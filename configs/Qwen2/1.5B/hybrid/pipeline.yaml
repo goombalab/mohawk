@@ -1,0 +1,20 @@
+LOAD:
+- configs/Qwen2/1.5B/hybrid/retrieval.yaml
+PaperConfig:
+  min_lr: 1.0e-8
+  name: retrieval-qwen
+  teacher: Qwen/Qwen2.5-1.5B-Instruct
+  heads: 10
+  stages:
+  - type: hstates
+    n_tokens: 5000000000
+    lr: 0.0001
+    effective_batch_size: 128
+    data: balanced
+    max_seq_len: 2048
+  - type: supervised
+    n_tokens: 7000000000
+    lr: 1.0e-05
+    effective_batch_size: 128
+    data: balanced
+    max_seq_len: 2048

@@ -7,6 +7,12 @@ from utils.config import Config
 from utils.distributed import get_device
 
 
+def distance(student, teacher):
+    if student.shape != teacher.shape:
+        raise ValueError(f"{student.shape} != {teacher.shape}")
+    return torch.linalg.vector_norm(student.float() - teacher.float(), dim=-1).mean()
+
+
 def _get_hidden_states(outputs):
     hidden_states = getattr(outputs, "hidden_states", None)
     if hidden_states is None:
@@ -78,7 +84,7 @@ def distill_step(
         assert hidden_states.size() == output.size()
 
         # Calculate hstates distance:
-        hstates_distance = torch.norm(hidden_states - output, p=2, dim=(-1,), dtype=torch.float32).mean()
+        hstates_distance = distance(hidden_states, output)
         scores.append(hstates_distance.item())
 
 

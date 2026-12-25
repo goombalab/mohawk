@@ -5,10 +5,13 @@ __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+.coverage
+.coverage.*
 .mypy_cache/
 .ruff_cache/
 
 # Virtual environments and local config
+/.vscode/launch.json
 .venv/
 venv/
 env/

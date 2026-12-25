@@ -1,3 +1,4 @@
+from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
 from transformers.models.llama.modeling_llama import LlamaAttention, LlamaConfig, LlamaRotaryEmbedding, DynamicCache
@@ -25,11 +26,14 @@ class Mixer(nn.Module):
             or attn_implementation != "flash_attention_2"
         ):
             self.model_cfg["_attn_implementation"] = attn_implementation
+        self.model_cfg.setdefault("num_key_value_heads", self.model_cfg["num_attention_heads"])
         config = LlamaConfig(**self.model_cfg)
         self.layer_idx = layer_idx
-        self.self_attn = LlamaAttention(config=config, layer_idx=layer_idx).to(dtype)
+        self.self_attn = apply_module_factory_kwargs(
+            LlamaAttention(config=config, layer_idx=layer_idx), {"device": device, "dtype": dtype}
+        )
         self._attention_mask = None
-        self.rotary_emb = LlamaRotaryEmbedding(config=config)
+        self.rotary_emb = LlamaRotaryEmbedding(config=config, device=device)
 
     def forward(
         self,

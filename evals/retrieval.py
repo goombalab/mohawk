@@ -1,0 +1,116 @@
+"""KV head ablation and the two retrieval-aware benchmark group means."""
+import argparse
+import json
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from dataloaders.DataGenerators.KVRetrieval import KVRetrieval
+from utils.build_model import build_n_load_model
+from utils.config import load_config
+
+
+GROUPS = {
+    "knowledge": ("arc_challenge", "arc_easy", "piqa", "winogrande", "hellaswag", "openbookqa"),
+    "retrieval": ("lambada_openai", "mmlu", "gsm8k", "swde", "kv"),
+}
+
+
+def coverage(student, teacher):
+    return {name: 100 * sum(student[t] for t in tasks) / sum(teacher[t] for t in tasks)
+            for name, tasks in GROUPS.items()}
+
+
+def examples(tokenizer, samples, seed):
+    # Use the same examples for every ablation. Qwen can split a number into digits.
+    source = KVRetrieval(num_pairs=50, seed=seed)
+    for _ in range(samples):
+        prefix, answer = source.generate_example().rsplit(" ", 1)
+        prompt = tokenizer.encode(prefix + " ")
+        ids = tokenizer.encode(prefix + " " + answer)
+        if ids[:len(prompt)] != prompt:
+            raise ValueError("Tokenizer merged the answer with the prompt")
+        yield torch.tensor(ids), len(prompt)
+
+
+@torch.inference_mode()
+def accuracy(model, data):
+    device = next(model.parameters()).device
+    correct = 0
+    for ids, start in data:
+        ids = ids.to(device)
+        logits = model(input_ids=ids[None, :-1], use_cache=False).logits
+        correct += int(torch.equal(logits[0, start-1:].argmax(-1), ids[start:]))
+    return correct / len(data)
+
+
+def rank_heads(teacher, data):
+    baseline = accuracy(teacher, data)
+    scores = []
+    for i, layer in enumerate(teacher.model.layers):
+        attn = layer.self_attn
+        for h in range(teacher.config.num_attention_heads):
+            def mask(module, args):
+                x = args[0].clone()
+                x[..., h * attn.head_dim:(h + 1) * attn.head_dim] = 0
+                return (x,)
+
+            handle = attn.o_proj.register_forward_pre_hook(mask)
+            try:
+                scores.append((baseline - accuracy(teacher, data), i, h))
+            finally:
+                handle.remove()
+    return sorted(scores, key=lambda row: -row[0])
+
+
+def cache_bytes(cfg, length):
+    """BF16 state and KV only, as in Appendix A.4. Excludes convolution buffers."""
+    state = kv = 0
+    for layer in cfg.ComponentsConfig.MixerModel.Blocks:
+        ssm = layer.ssm_layer.input
+        heads = layer.attn_layer.input.num_attention_heads
+        state += (ssm.n_v_heads - heads) * ssm.headdim * ssm.d_state * 2
+        kv += layer.attn_layer.input.num_key_value_heads * ssm.headdim * 4 * length
+    return {"state_bytes": state, "kv_bytes": kv, "total_bytes": state + kv}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--rank", type=Path, help="Write teacher head ranking to JSON")
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--samples", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--length", type=int, help="Report analytical memory only")
+    parser.add_argument("--student-scores", type=Path)
+    parser.add_argument("--teacher-scores", type=Path)
+    args = parser.parse_args()
+    cfg = load_config(args.config)
+    if args.length is not None:
+        print(json.dumps(cache_bytes(cfg, args.length)))
+        return
+    source = cfg.PaperConfig.teacher
+    tokenizer = AutoTokenizer.from_pretrained(source)
+    data = list(examples(tokenizer, args.samples, args.seed))
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    teacher = AutoModelForCausalLM.from_pretrained(source).to(device).eval()
+    if args.rank:
+        scores = rank_heads(teacher, data)
+        args.rank.write_text(json.dumps([[i, h] for _, i, h in scores]))
+        args.rank.with_suffix(".drops.json").write_text(json.dumps(scores))
+    results = {"teacher": accuracy(teacher, data)}
+    del teacher
+    if args.checkpoint:
+        student = build_n_load_model(args.checkpoint, device=device).model.eval()
+        results["student"] = accuracy(student, data)
+        if args.teacher_scores and args.student_scores:
+            scores = json.loads(args.student_scores.read_text())
+            reference = json.loads(args.teacher_scores.read_text())
+            results["coverage"] = coverage(dict(scores, kv=results["student"]),
+                                           dict(reference, kv=results["teacher"]))
+    print(json.dumps(results))
+
+
+if __name__ == "__main__":
+    main()

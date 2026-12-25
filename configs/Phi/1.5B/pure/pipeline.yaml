@@ -1,0 +1,25 @@
+LOAD:
+- configs/Phi/1.5B/base/phi_mamba2.yaml
+PaperConfig:
+  name: phi-mamba
+  teacher: microsoft/phi-1_5
+  freeze_mlp: false
+  stages:
+  - type: matrices
+    n_tokens: 80000000
+    lr: 0.0005
+    effective_batch_size: 16
+    data: c4
+    max_seq_len: 2048
+  - type: hstates
+    n_tokens: 160000000
+    lr: 0.002
+    effective_batch_size: 16
+    data: c4
+    max_seq_len: 2048
+  - type: supervised
+    n_tokens: 2760000000
+    lr: 0.0002
+    effective_batch_size: 256
+    data: c4
+    max_seq_len: 2048

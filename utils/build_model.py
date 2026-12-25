@@ -6,7 +6,6 @@ from utils.config import Config
 from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 from utils.utils import is_valid_hf_model_name
 from utils.logging import logger
-from utils.distributed import local_rank, world_size
 import external_models
 
 
@@ -191,7 +190,7 @@ def build_n_load_model(
         model = build_local_model(
             builder_cfg=components_cfg,
             dtype=model_dtype,
-            device=device,
+            device="cpu",  # load_weights materializes checkpoints on CPU.
             attn_implementation=attn_implementation,
             **kwargs,
         )
@@ -202,6 +201,8 @@ def build_n_load_model(
             load_cfgs=[Config.from_dict({"path": model_id})],
             model_dtype=model_dtype,
         )
+        if device is not None:
+            model.to(device=device)
         return SimpleNamespace(model=model)
 
     model_dtype = torch.float32 if model_dtype in {None, "auto"} else _resolve_model_dtype(model_dtype)

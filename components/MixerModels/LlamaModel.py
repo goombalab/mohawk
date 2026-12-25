@@ -55,7 +55,8 @@ class MixerModel(nn.Module):
 
         # Final layer norm
         norm_epsilon = self.config.input.norm_epsilon
-        self.final_layernorm = LlamaRMSNorm(hidden_size=d_model, eps=norm_epsilon)
+        norm = nn.LayerNorm if self.config.input.lm_head_prenorm == "layer" else LlamaRMSNorm
+        self.final_layernorm = norm(d_model, eps=norm_epsilon)
         self.final_layernorm = apply_module_factory_kwargs(
             self.final_layernorm, factory_kwargs
         )

@@ -1,0 +1,3 @@
+LOAD: [configs/Qwen2/1.5B/hybrid/pipeline.yaml]
+PaperConfig:
+  heads: 0

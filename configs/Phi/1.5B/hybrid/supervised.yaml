@@ -1,18 +1,4 @@
 LOAD:
-  - ./configs/Phi/1.5B/base/_supervised.yaml
-  - ./configs/Phi/1.5B/hybrid/components.yaml
-
-DistillConfig:
-  name: test5
-  teacher_model: microsoft/phi-1_5 # llama, phi
-  type: supervised # hstates vs supervised
-  
-LoadConfig:
-  model:
-    - null
-    - path: <path-to-checkpoint>  # Replace with your checkpoint path
-      strict: false
-  optimizer:
-    - null
-    - path: null
-      strict: false
+- configs/Phi/1.5B/hybrid/pipeline.yaml
+PaperConfig:
+  only: supervised

@@ -15,6 +15,7 @@ class KVRetrieval(BaseDataGenerator):
         """
         self.num_pairs = num_pairs
         self.seed = seed
+        self.words = RandomWord(rng=random.Random(seed))
         self.numbers = list(range(100))
         self.random = random.Random(seed)  # Create an isolated random instance
 
@@ -27,7 +28,7 @@ class KVRetrieval(BaseDataGenerator):
 
     def generate_example(self):
         # Use the isolated random instance for randomness
-        keys = RandomWord().random_words(self.num_pairs)
+        keys = self.words.random_words(self.num_pairs)
         values = self.random.sample(self.numbers, self.num_pairs)
         kv_pairs = OrderedDict(zip(keys, values))
 
@@ -37,7 +38,7 @@ class KVRetrieval(BaseDataGenerator):
 
         # Create the example
         question = (
-            f"Memorize the following dictionary:\n" +
+            "Memorize the following dictionary:\n" +
             "\n".join([f"{k}:{v}" for k, v in kv_pairs.items()]) +
             f"\nThe value of the key '{selected_key}' is {answer}"
         )

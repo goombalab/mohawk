@@ -1,11 +1,4 @@
 LOAD:
-  - ./configs/Phi/1.5B/base/_supervised.yaml
-  - ./configs/Phi/1.5B/base/phi_mamba2.yaml
-
-DistillConfig:
-  name: phi_mamba
-
-LoadConfig:
-  model:
-    - path: <path-to-checkpoint>  # Replace with your checkpoint path
-      strict: true
+- configs/Phi/1.5B/pure/pipeline.yaml
+PaperConfig:
+  only: supervised

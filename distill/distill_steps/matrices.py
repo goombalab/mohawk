@@ -1,10 +1,16 @@
-from typing import Dict, List
+from typing import List
 
 import torch
 
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
+
+
+def distance(student, teacher):
+    if student.shape != teacher.shape:
+        raise ValueError(f"{student.shape} != {teacher.shape}")
+    return torch.linalg.matrix_norm(student.float() - teacher.float(), ord="fro").mean()
 
 
 def _get_hidden_states(outputs):
@@ -74,9 +80,7 @@ def distill_step(
 
         # Calculate mixer distance:
         assert transfer_matrix.size() == attn_matrix.size()
-        matrix_distance = torch.linalg.matrix_norm(
-            transfer_matrix - attn_matrix, ord="fro"
-        ).mean()
+        matrix_distance = distance(transfer_matrix, attn_matrix)
         scores.append(matrix_distance.item())
         total_loss = matrix_distance if total_loss is None else total_loss + matrix_distance
 

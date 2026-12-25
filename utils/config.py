@@ -202,6 +202,19 @@ def load_config(config_path, CONSTANTS={}):
     config = _load_config(config_path)
     config = Config.from_dict(config)
     config = interpolate(config, config, CONSTANTS)
+    if hasattr(config, "PaperConfig"):
+        paper = config.PaperConfig
+        if hasattr(paper, "heads"):
+            from utils.retrieval import HEADS_BY_TEACHER, select_heads
+
+            if hasattr(paper, "d_state"):
+                config.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state = paper.d_state
+            if hasattr(paper, "ranking"):
+                with open(paper.ranking) as f:
+                    ranking = json.load(f)
+            else:
+                ranking = HEADS_BY_TEACHER[paper.teacher]
+            select_heads(config, ranking)
     return config
 
 

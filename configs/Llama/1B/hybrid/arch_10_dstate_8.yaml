@@ -1,0 +1,3 @@
+LOAD: [configs/Llama/1B/hybrid/architecture_10.yaml]
+PaperConfig:
+  d_state: 8

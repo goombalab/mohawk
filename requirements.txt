@@ -33,7 +33,7 @@ pytorch-lightning>=1.9.5  # Required for pl_bolts.optimizers.lr_scheduler
 
 # Data generation utilities (for NeedleInHaystackDataset)
 nltk>=3.9.0
-wonderwords>=2.2.0
+wonderwords>=3.0.0
 
 # Visualization (for tools)
 matplotlib>=3.8.0

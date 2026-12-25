@@ -1,0 +1,64 @@
+ComponentsConfig:
+  name: LayeredMambaLM
+  input:
+    vocab_size: 128256
+    tie_embeddings: true
+    pad_vocab_size_multiple: 8
+    lm_head_bias: false
+  MixerModel:
+    name: LlamaModel
+    input:
+      d_model: 2048
+      n_layer: 16
+      lm_head_prenorm: rms
+      norm_epsilon: 1.0e-05
+      rope_scaling:
+        factor: 32.0
+        low_freq_factor: 1.0
+        high_freq_factor: 4.0
+        original_max_position_embeddings: 8192
+        rope_type: llama3
+      rope_theta: 500000.0
+      max_position_embeddings: 131072
+      head_dim: 64
+      num_attention_heads: 32
+    Blocks:
+    - name: DoubleBlockAdapter
+      n_layers: 1
+      input:
+        resid_dropout: 0.0
+        mlp_intermediate_size: 8192
+        mlp_act_fn: silu
+        norm_epsilon: 1.0e-05
+      ssm_layer:
+        name: DiscreteMamba2
+        input:
+          use_ref_impl: false
+          d_state: 64
+          n_qk_heads: 32
+          n_v_heads: 32
+          expand: 1
+          chunk_size: 128
+          headdim: 64
+          activation: identity
+          bias: false
+          norm_cls: none
+          initializer:
+            z: identity
+            a_log: default
+            x: default
+            B: default
+            C: default
+            D: default
+            out: default
+            convolution: identity
+      attn_layer:
+        name: LlamaAttention
+        input:
+          num_attention_heads: 0
+          attention_bias: false
+          head_dim: 64
+          _attn_implementation: eager
+          rope_theta: 500000
+          max_position_embeddings: 131072
+          num_key_value_heads: 0

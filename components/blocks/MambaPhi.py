@@ -75,6 +75,7 @@ class Block(nn.Module):
         # Apply Mixer
         mixer_outputs = self.mixer(
             hidden_states,
+            position_ids=kwargs.get('position_ids'),
             return_mixer_matrix=return_mixer_matrix,
             inference_params=inference_params,
         )

@@ -1,0 +1,4 @@
+LOAD:
+- configs/Llama/8B/pure/pipeline.yaml
+PaperConfig:
+  only: hstates

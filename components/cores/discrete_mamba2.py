@@ -12,10 +12,8 @@ except ImportError:
 
 try:
     from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
-    from mamba_ssm.modules.ssd_minimal import ssd_minimal_discrete as mamba_ssd_minimal_discrete
 except ImportError:
     mamba_chunk_scan_combined = None
-    mamba_ssd_minimal_discrete = None
 
 from .discrete_mamba2_ref import materialize_mixer
 from .discrete_mamba2_ref import ssd_minimal_discrete as ref_ssd_minimal_discrete
@@ -226,34 +224,17 @@ class Mixer(nn.Module):
         B = rearrange(B, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
         C = rearrange(C, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
 
-        # SSM forward
-        if use_ref_impl:
-            if mamba_ssd_minimal_discrete is None:
-                result = ref_ssd_minimal_discrete(
-                    X=x,
-                    A_log=-F.softplus(A_log).to(B.dtype),
-                    B=B,
-                    C=C,
-                    block_len=chunk_size,
-                    initial_states=None,
-                )
-            else:
-                result = mamba_ssd_minimal_discrete(
-                    X=x,
-                    A=-A_log.exp().to(B.dtype),
-                    B=B,
-                    C=C,
-                    block_len=chunk_size,
-                    initial_states=None,
-                )
-            
+        if return_mixer_matrix:
+            outputs["transfer_matrix"] = materialize_mixer(
+                A_log[:, :seqlen], B[:, :seqlen], C[:, :seqlen], self.D
+            )
+
+        if use_ref_impl or not u.is_cuda or mamba_chunk_scan_combined is None:
+            result = ref_ssd_minimal_discrete(
+                X=x, A_log=-F.softplus(A_log).to(B.dtype), B=B, C=C,
+                block_len=chunk_size,
+            )
         else:
-            if mamba_chunk_scan_combined is None:
-                raise ImportError(
-                    "DiscreteMamba2 fast path requires mamba_ssm. Install the "
-                    "optional CUDA/SSM dependencies or set `use_ref_impl: true` "
-                    "for the reference implementation."
-                )
             if position_ids is not None:
                 # Ensure position_ids has correct batch dimension
                 if position_ids.dim() == 1:
@@ -279,12 +260,11 @@ class Mixer(nn.Module):
                 x=x / F.softplus(A_log).to(x.dtype).unsqueeze(-1),
                 dt=A_log,
                 dt_softplus=True,
-                A=-torch.ones(self.n_v_heads, device=A_log.device), #todo: should be nheads
+                A=-torch.ones(self.n_v_heads, device=A_log.device),
                 B=B,
                 C=C,
                 chunk_size=chunk_size,
                 seq_idx=seq_idx,
-                # initial_states=(state["ssm"] if state is not None else None), # currently not supported by mamba_ssm.utils.generation
                 return_final_states=(state is not None),
             )
 
@@ -313,10 +293,6 @@ class Mixer(nn.Module):
         out = self.out_proj(y)
         outputs["hidden_states"] = out[:, :seqlen, :]
 
-        if return_mixer_matrix:
-            outputs["transfer_matrix"] = materialize_mixer(
-                A_log=A_log, B=B, C=C, D=self.D
-                )
         return outputs
 
     def step(self, u, state, **kwargs):
@@ -356,7 +332,7 @@ class Mixer(nn.Module):
         C = rearrange(C, "b (h s) -> b h s", h=self.n_qk_heads)
 
         state["ssm"] = state["ssm"].to(x.dtype)
-        if self.use_ref_impl:
+        if self.use_ref_impl or not x.is_cuda or selective_state_update is None:
             y, ssm_state = ref_step(
                 x=x,
                 B=B,
@@ -365,10 +341,6 @@ class Mixer(nn.Module):
                 state=state,
             )
             state["ssm"].copy_(ssm_state)
-        elif selective_state_update is None:
-            raise ImportError(
-                "DiscreteMamba2 autoregressive step requires mamba_ssm selective_state_update."
-            )
         else:
             zeros = torch.zeros((self.n_v_heads, self.headdim), device=A_log.device).to(dtype=x.dtype)
             ones = torch.ones((self.n_v_heads, self.headdim, self.d_state), device=A_log.device).to(dtype=x.dtype)
@@ -445,7 +417,7 @@ class Mixer(nn.Module):
     def convolutional_forward(self, xBC, padded_len):
         xBC_fast = xBC.transpose(1, 2)
         fast_conv_supported = (
-            causal_conv1d_fn is not None
+            xBC.is_cuda and causal_conv1d_fn is not None
             and self.activation in ["silu", "swish", "identity"]
             and xBC_fast.stride(0) % 8 == 0
             and xBC_fast.stride(2) % 8 == 0
@@ -466,7 +438,7 @@ class Mixer(nn.Module):
     def convolutional_step(self, xBC, conv_state):
         # Convolutional layer
         conv_state = conv_state.to(xBC.dtype)
-        if causal_conv1d_update:
+        if xBC.is_cuda and causal_conv1d_update:
             # from causal_conv1d.causal_conv1d_interface import causal_conv1d_update_ref
             xBC = causal_conv1d_update(
                 xBC,

@@ -1,3 +1,4 @@
+from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
 # from transformers.models.qwen2.modeling_qwen2 import Qwen2Attention, Qwen2Config, Qwen2RotaryEmbedding, DynamicCache
@@ -25,9 +26,12 @@ class Mixer(nn.Module):
             or attn_implementation != "flash_attention_2"
         ):
             self.model_cfg["_attn_implementation"] = attn_implementation
+        self.model_cfg.setdefault("num_key_value_heads", self.model_cfg["num_attention_heads"])
         config = Qwen2Config(**self.model_cfg)
         self.layer_idx = layer_idx
-        self.self_attn = Qwen2Attention(config=config, layer_idx=layer_idx).to(dtype)
+        self.self_attn = apply_module_factory_kwargs(
+            Qwen2Attention(config=config, layer_idx=layer_idx), {"device": device, "dtype": dtype}
+        )
         self._attention_mask = None
         self.rotary_emb = Qwen2RotaryEmbedding(config=config, device=device)
 

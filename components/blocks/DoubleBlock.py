@@ -17,6 +17,8 @@ from components.registry import Registry
 
 
 class Block(nn.Module):
+    split_heads = False
+
     def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
         """
         Simple block wrapping a mixer class with LayerNorm/RMSNorm and residual connection"
@@ -40,17 +42,19 @@ class Block(nn.Module):
         self.att_heads = config.attn_layer.input.num_attention_heads if config.get("attn_layer", None) is not None else 0
         
 
-        # SSM
-        MixerClass = Registry(config.ssm_layer.name)
-        self.mixer1 = MixerClass(
-            d_model=self.d_model,
-            d_inner=self.head_dim*self.ssm_heads,
-            layer_idx=layer_idx,
-            **kwargs,
-            **config.ssm_layer.input,
-            **factory_kwargs
-        )
-        
+        ssm_input = dict(config.ssm_layer.input)
+        if self.split_heads:
+            if self.ssm_heads * self.head_dim != d_model or not 0 <= self.att_heads <= self.ssm_heads:
+                raise ValueError("Expected one head slot per head_dim features")
+            self.ssm_heads -= self.att_heads
+            ssm_input.update(n_v_heads=self.ssm_heads, n_qk_heads=self.ssm_heads)
+        self.mixer1 = None
+        if self.ssm_heads:
+            self.mixer1 = Registry(config.ssm_layer.name)(
+                d_model=d_model, d_inner=self.head_dim * self.ssm_heads,
+                layer_idx=layer_idx, **kwargs, **ssm_input, **factory_kwargs
+            )
+
         # Attention
         attn_layer_name = config.attn_layer.name
         if self.att_heads > 0:
@@ -59,7 +63,8 @@ class Block(nn.Module):
                 d_model=self.d_model,
                 layer_idx=layer_idx,
                 **kwargs,
-                **config.attn_layer.input,
+                # Transformers checks for a plain dict when selecting scaled RoPE.
+                **config.attn_layer.input.to_dict(),
                 **factory_kwargs
             )
         
@@ -75,8 +80,9 @@ class Block(nn.Module):
             raise ValueError(f"Attention layer {attn_layer_name} not supported")
         
         # Other components
-        self.input_layernorm = RMSNorm(hidden_size=self.d_model, eps=1e-5)
-        self.post_attention_layernorm = RMSNorm(hidden_size=self.d_model, eps=1e-5)
+        eps = config.input.get("norm_epsilon", 1e-5)
+        self.input_layernorm = RMSNorm(hidden_size=self.d_model, eps=eps)
+        self.post_attention_layernorm = RMSNorm(hidden_size=self.d_model, eps=eps)
         self.mlp = MLP(
             MLPConfig(
                 hidden_size=self.d_model,
@@ -95,7 +101,7 @@ class Block(nn.Module):
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         ssm_cache = self.mixer1.allocate_inference_cache(
             batch_size, max_seqlen, dtype=dtype, **kwargs
-        )
+        ) if self.mixer1 is not None else {}
         if isinstance(ssm_cache, dict):
             cache = dict(ssm_cache)
         else:
@@ -123,13 +129,18 @@ class Block(nn.Module):
         inference_params=None,
         **kwargs
     ):
-        hidden_states = hidden_states + self.apply_mixers(
+        run_mlp = kwargs.pop('run_mlp_component', True)
+        mixed = self.apply_mixers(
             hidden_states, 
             position_ids=position_ids,
             position_embeddings=position_embeddings,
             inference_params=inference_params,
             **kwargs
             ).to(hidden_states.dtype)
+
+        if not run_mlp:
+            return {'hidden_states': mixed}
+        hidden_states = hidden_states + mixed
 
         # Fully Connected
         residual = hidden_states
@@ -166,66 +177,32 @@ class Normalize(nn.Module):
         out_attn_scaled = out_attn_unit * (std_mamba + self.eps) + mean_mamba  # match mamba's per-token stats
         return out_attn_scaled
 
-class Adapter(nn.Module):
-    def __init__(self, d_model, config, factory_kwargs):
-        super().__init__()
-        self.d_model = d_model
-        self.config = config
-        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=True)
-        self.out_proj = apply_module_factory_kwargs(self.out_proj, factory_kwargs)
-        self.norm = Normalize(eps=1e-5)
-
-    def forward(self, att_hidden_state, ssm_hidden_state, hidden_states):
-        att_hidden_state = self.norm(att_hidden_state, ssm_hidden_state)
-        att_hidden_state = self.out_proj(att_hidden_state)
-        return att_hidden_state
-    
 class DoubleBlockAdapter(Block):
+    """Retained attention slots followed by complementary recurrent slots."""
+
+    split_heads = True
+
     def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
         super().__init__(d_model, config, factory_kwargs, layer_idx, **kwargs)
-        if hasattr(self, "mixer2"):
-            self.adapter = Adapter(d_model, config, factory_kwargs)
-        
-    def apply_mixers(self, hidden_states, position_ids=None, position_embeddings=None, inference_params=None, **kwargs):
-        hidden_states = self.input_layernorm(hidden_states)
+        self.normalize = Normalize()
+        if self.att_heads:
+            self.mixer2.self_attn.o_proj = nn.Identity()
+        if self.ssm_heads:
+            self.mixer1.out_proj = nn.Identity()
+        self.out_proj = nn.Linear(d_model, d_model, bias=False, **factory_kwargs)
 
-        # Apply Mixer1
-        ssm_outputs = self.mixer1(
-            hidden_states,
-            position_ids=position_ids,
-            position_embeddings=position_embeddings,
-            inference_params=inference_params,
-            **kwargs,
-        )
-        if isinstance(ssm_outputs, Tensor):
-            ssm_outputs = {"hidden_states": ssm_outputs}
-        ssm_hidden_state = ssm_outputs["hidden_states"]
-        
-        # Apply Mixer2 (if present)
-        if hasattr(self, "mixer2"):
-            att_output = self.mixer2(
-                hidden_states,
-                position_ids=position_ids,
-                position_embeddings=position_embeddings,
-                inference_params=inference_params,
-                **kwargs,
-            )
-            assert ssm_outputs["hidden_states"].shape == att_output["hidden_states"].shape
-            att_hidden_state = att_output["hidden_states"]
-            att_hidden_state = self.adapter(att_hidden_state, ssm_hidden_state, hidden_states)
-        else:
-            att_hidden_state = None
+    def apply_mixers(self, hidden_states, **kwargs):
+        x = self.input_layernorm(hidden_states)
+        recurrent = self.mixer1(x, **kwargs)["hidden_states"] if self.ssm_heads else None
+        if not self.att_heads:
+            return self.out_proj(recurrent)
+        attention = self.mixer2(x, **kwargs)["hidden_states"]
+        if recurrent is None:
+            return self.out_proj(attention)
+        aligned = self.normalize(attention, recurrent)
+        return self.out_proj(torch.cat((aligned, recurrent), dim=-1))
 
 
-        # Residual connection
-        if att_hidden_state is not None:
-            return (ssm_hidden_state + att_hidden_state) * 0.5
-        
-        return ssm_hidden_state
-
-############################################################################
-############################################################################
-############################################################################
 class DoubleBlockVanilla(Block):
     def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
         super().__init__(d_model, config, factory_kwargs, layer_idx, **kwargs)

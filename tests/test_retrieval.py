@@ -3,8 +3,8 @@ import torch
 from torch import nn
 from transformers import AutoModelForCausalLM, LlamaConfig, Qwen2Config
 
-from components.blocks.DoubleBlock import DoubleBlockAdapter
-from evals.retrieval import cache_bytes, coverage, GROUPS, rank_heads
+from components.blocks.DoubleBlock import RetrievalHybridBlock
+from evals.retrieval import GROUPS, benchmark_coverage, cache_bytes, rank_heads
 from utils.config import load_config
 from utils.retrieval import select_heads, transfer_heads
 
@@ -25,7 +25,7 @@ def test_head_budget(family, count):
 @pytest.mark.parametrize("ranking", [[[0, 1]], [[0, 1], [0, 1]], [[0, 2], [16, 0]], [[0, -1], [0, 0]]])
 def test_invalid_ranking(ranking):
     cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml")
-    cfg.PaperConfig.heads = 2
+    cfg.PipelineConfig.heads = 2
     with pytest.raises(ValueError):
         select_heads(cfg, ranking)
 
@@ -41,7 +41,7 @@ def test_gqa_transfer_and_single_shared_projection(family, config_cls):
     attention = block.attn_layer.input
     attention.num_attention_heads = attention.num_key_value_heads = 2
     attention.head_dim = 8
-    model = DoubleBlockAdapter(32, block, {"device": "cpu", "dtype": torch.float32}, 0,
+    model = RetrievalHybridBlock(32, block, {"device": "cpu", "dtype": torch.float32}, 0,
                                attn_implementation="eager")
     config = config_cls(hidden_size=32, head_dim=8, num_attention_heads=4, num_key_value_heads=2,
                         intermediate_size=64, num_hidden_layers=1, vocab_size=32)
@@ -77,7 +77,7 @@ def test_cache_accounting_and_group_means():
     teacher = {task: 0.5 for tasks in GROUPS.values() for task in tasks}
     teacher["kv"] = 1.0
     student = dict(teacher, kv=0.4, piqa=0.8)
-    assert coverage(student, teacher) == pytest.approx({"knowledge": 110, "retrieval": 80})
+    assert benchmark_coverage(student, teacher) == pytest.approx({"knowledge": 110, "retrieval": 80})
 
 
 def test_ablation_ranks_every_head_and_removes_hooks():

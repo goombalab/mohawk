@@ -28,10 +28,10 @@ def main():
         raise ValueError("At least one config path must be provided.")
     configs = [load_config(path, {"slurm_job_id": os.getenv("SLURM_JOBID", "0")})
                for path in paths]
-    if any("PaperConfig" in cfg for cfg in configs):
+    if any("PipelineConfig" in cfg for cfg in configs):
         from distill.pipeline import run
 
-        if not all("PaperConfig" in cfg for cfg in configs):
+        if not all("PipelineConfig" in cfg for cfg in configs):
             raise ValueError("Run pipeline and legacy configs separately")
         run(configs, args)
     else:

@@ -1,4 +1,4 @@
 LOAD:
 - configs/Llama/3B/pure/pipeline.yaml
-PaperConfig:
+PipelineConfig:
   only: matrices

@@ -60,7 +60,7 @@ def configure_trainable_layers(student, objective, freeze_mlp):
             mixer.conv1d.requires_grad_(False)
         alignment_layers.append(i)
     if not alignment_layers and not end_to_end:
-        raise ValueError("No recurrent layers to backward_alignment")
+        raise ValueError("No recurrent layers to align")
     return alignment_layers
 
 
@@ -80,7 +80,7 @@ def matrix_target(attention, student_heads, kv_heads, mapping="repeat"):
     return attention.index_select(1, indices)
 
 
-def backward_alignment(student, teacher, alignment_layers, tokens, objective, accumulation_steps, mapping="append_group_mean"):
+def alignment_backward(student, teacher, alignment_layers, tokens, objective, accumulation_steps, mapping="append_group_mean"):
     """Consume targets during the teacher forward, keeping only one quadratic target live."""
     losses = []
     positions = torch.arange(tokens.size(1), device=tokens.device)[None]
@@ -142,7 +142,7 @@ def save_student(student, cfg, output, rank, distributed):
     if rank == 0:
         output.mkdir(parents=True, exist_ok=True)
         metadata = cfg.to_dict()
-        metadata["TrainConfig"] = dict(tokenizer=cfg.PaperConfig.teacher, model_dtype="float32",
+        metadata["TrainConfig"] = dict(tokenizer=cfg.PipelineConfig.teacher, model_dtype="float32",
                                        attn_implementation="eager", mixed_precision=False)
         (output / "config.json").write_text(json.dumps(metadata, indent=2))
         temporary = output / "pytorch_model.tmp"
@@ -233,7 +233,7 @@ def validation_loss(student, teacher, validation, device, world_size):
 
 
 def train_stage(cfg, phases, previous_checkpoint, args, rank, world_size, device, monitored_phase):
-    pipeline_cfg = cfg.PaperConfig
+    pipeline_cfg = cfg.PipelineConfig
     stage, _ = phases[0]
     if previous_checkpoint is not None:
         # A later logit teacher can have a different embedding layout.
@@ -333,8 +333,10 @@ def train_phase(student, teacher, alignment_layers, optimizer, scheduler, stage,
             ids = next(stream).to(device)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 if alignment_layers:
-                    loss = backward_alignment(student, teacher, alignment_layers, ids, stage.type, accumulation_steps,
-                                 stage.get("head_mapping", "append_group_mean"))
+                    loss = alignment_backward(
+                        student, teacher, alignment_layers, ids, stage.type, accumulation_steps,
+                        stage.get("head_mapping", "append_group_mean"),
+                    )
                 else:
                     loss = logit_loss(student, teacher, ids)
             if not alignment_layers:
@@ -389,7 +391,7 @@ def run(configs, args):
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
     try:
         for cfg in configs:
-            pipeline_cfg = cfg.PaperConfig
+            pipeline_cfg = cfg.PipelineConfig
             name = pipeline_cfg.name
             if "heads" in pipeline_cfg:
                 state_size = cfg.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state

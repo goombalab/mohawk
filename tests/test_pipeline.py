@@ -33,7 +33,7 @@ RECIPES = {
 def test_published_shapes_and_schedules(recipe):
     width, depth, budgets = RECIPES[recipe]
     cfg = load_config(f"configs/{recipe}/pipeline.yaml")
-    stages = cfg.PaperConfig.stages
+    stages = cfg.PipelineConfig.stages
     assert [s.n_tokens for s in stages] == [n * 10**6 for n in budgets]
     assert [s.type for s in stages] == {
         2: ["hstates", "supervised"],
@@ -42,7 +42,7 @@ def test_published_shapes_and_schedules(recipe):
     }[len(budgets)]
     for kind in {s.type for s in stages}:
         single = load_config(f"configs/{recipe}/{kind}.yaml")
-        assert single.PaperConfig.only == kind
+        assert single.PipelineConfig.only == kind
         assert single.ComponentsConfig.to_dict() == cfg.ComponentsConfig.to_dict()
 
     c = cfg.ComponentsConfig
@@ -59,19 +59,19 @@ def test_published_shapes_and_schedules(recipe):
         assert all(s.data == "c4" for s in stages)
     elif recipe.endswith("pure"):
         assert all((b.mixer.n_v_heads, b.mixer.d_state) == (32, 64) for b in layers)
-        assert all(s.data == "fineweb4" for s in stages[:-1])
+        assert all(s.data == "fineweb_edu_4plus" for s in stages[:-1])
         assert stages[-1].teacher == "meta-llama/Llama-3.1-70B-Instruct"
         assert (stages[-1].data, stages[-1].epochs, stages[-1].max_seq_len) == ("hermes", 4, 4096)
     else:
         assert sum(b.att_heads for b in layers) == 10
         assert all(b.att_heads + b.ssm_heads == width // b.head_dim for b in layers)
-        assert all(s.data == "balanced" for s in stages)
+        assert all(s.data == "fineweb_finemath" for s in stages)
 
 
 def local_pipeline(recipe, root):
     """Use real HF teachers with three layers, including the 24-to-32 head case."""
     cfg = load_config(f"configs/{recipe}/pipeline.yaml")
-    pipeline_cfg, components = cfg.PaperConfig, cfg.ComponentsConfig
+    pipeline_cfg, components = cfg.PipelineConfig, cfg.ComponentsConfig
     model = components.MixerModel
     phi = recipe.startswith("Phi")
     three = recipe == "Llama/3B/pure"
@@ -180,10 +180,10 @@ def test_wrong_head_map_rejected_at_stage_boundary(tmp_path, monkeypatch, offlin
     path = Path(args[1])
     cfg = yaml.safe_load(path.read_text())
     monkeypatch.setattr(sys, "argv", ["run.py", *args])
-    cfg["PaperConfig"]["only"] = "hstates"
+    cfg["PipelineConfig"]["only"] = "hstates"
     path.write_text(yaml.safe_dump(cfg))
     run.main()
-    cfg["PaperConfig"]["only"] = "supervised"
+    cfg["PipelineConfig"]["only"] = "supervised"
     path.write_text(yaml.safe_dump(cfg))
     (tmp_path / "heads.json").write_text("[[0,0],[1,1],[1,2]]")
     with pytest.raises(ValueError, match="retained heads changed"):
@@ -216,7 +216,7 @@ def test_reject_bad_schedule_before_loading_teachers(field, value, reason, tmp_p
     from argparse import Namespace
 
     cfg = load_config("configs/Llama/1B/pure/pipeline.yaml")
-    cfg.PaperConfig.stages[0][field] = value
+    cfg.PipelineConfig.stages[0][field] = value
     with pytest.raises(ValueError, match=reason):
         pipeline.run([cfg], Namespace(micro_batch=2, output=tmp_path))
 
@@ -239,10 +239,10 @@ def test_stage_ownership_and_mixer_target(tmp_path, offline):
     assert not any(p.requires_grad for p in first.mlp.parameters())
     ids = torch.arange(13)[None]
     # The hidden-state target must be independent of the student's residual MLP.
-    original = pipeline.backward_alignment(student, teacher, active, ids, "hstates", 1)
+    original = pipeline.alignment_backward(student, teacher, active, ids, "hstates", 1)
     with torch.no_grad():
         first.mlp.fc2.bias.fill_(50)
-    changed = pipeline.backward_alignment(student, teacher, active, ids, "hstates", 1)
+    changed = pipeline.alignment_backward(student, teacher, active, ids, "hstates", 1)
     torch.testing.assert_close(original, changed)
     assert not teacher.model.layers[0].self_attn._forward_hooks
     assert not teacher.model.layers[0]._forward_pre_hooks

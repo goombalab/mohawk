@@ -177,7 +177,7 @@ class Normalize(nn.Module):
         out_attn_scaled = out_attn_unit * (std_mamba + self.eps) + mean_mamba  # match mamba's per-token stats
         return out_attn_scaled
 
-class DoubleBlockAdapter(Block):
+class RetrievalHybridBlock(Block):
     """Retained attention slots followed by complementary recurrent slots."""
 
     split_heads = True

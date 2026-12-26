@@ -54,7 +54,7 @@ from utils.config import load_config, Config
 os.environ["LOGURU_LEVEL"] = "DEBUG"
 
 
-from utils.retrieval import HEADS_BY_TEACHER, transfer_heads
+from utils.retrieval import HEAD_RANKINGS, transfer_heads
 
 
 def parse_args():
@@ -62,10 +62,10 @@ def parse_args():
 
 
 def get_heads_for_teacher(teacher_dir):
-    if teacher_dir not in HEADS_BY_TEACHER:
-        supported = ", ".join(HEADS_BY_TEACHER.keys())
+    if teacher_dir not in HEAD_RANKINGS:
+        supported = ", ".join(HEAD_RANKINGS.keys())
         raise ValueError(f"Teacher model {teacher_dir} not supported. Supported models: {supported}")
-    return HEADS_BY_TEACHER[teacher_dir]
+    return HEAD_RANKINGS[teacher_dir]
 
 
 def parse_heads(heads_arg):
@@ -112,18 +112,18 @@ def main():
         config_path=args.config,
         CONSTANTS={"slurm_job_id": 0},
     )
-    if "PaperConfig" in cfg:
+    if "PipelineConfig" in cfg:
         from transformers import AutoModelForCausalLM
         from distill.pipeline import build_student, initialize_from_teacher, save_student
         from utils.retrieval import select_heads
 
-        if "heads" not in cfg.PaperConfig:
+        if "heads" not in cfg.PipelineConfig:
             raise ValueError("Expected a retrieval hybrid pipeline")
         if args.heads:
             heads = parse_heads(args.heads)
-            cfg.PaperConfig.heads = len(heads)
+            cfg.PipelineConfig.heads = len(heads)
             select_heads(cfg, heads)
-        teacher = AutoModelForCausalLM.from_pretrained(cfg.PaperConfig.teacher)
+        teacher = AutoModelForCausalLM.from_pretrained(cfg.PipelineConfig.teacher)
         student = build_student(cfg, teacher)
         initialize_from_teacher(student, teacher)
         save_student(student, cfg, Path(args.output), 0, False)

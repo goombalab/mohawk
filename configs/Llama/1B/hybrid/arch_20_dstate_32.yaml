@@ -1,3 +1,3 @@
 LOAD: [configs/Llama/1B/hybrid/architecture_20.yaml]
-PaperConfig:
+PipelineConfig:
   d_state: 32

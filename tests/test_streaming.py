@@ -32,13 +32,13 @@ def streams(monkeypatch):
 
 
 def test_filter_threshold_and_chat_format(streams):
-    filtered = documents("fineweb4", streams, 0, 1)
+    filtered = documents("fineweb_edu_4plus", streams, 0, 1)
     assert [next(filtered) for _ in range(3)] == [[2, 0], [3, 0], [2, 0]]
     assert next(documents("hermes", streams, 0, 1)) == [5, 6, 0]
 
 
 def test_balanced_by_tokens_not_dataset_size(streams):
-    stage = Config(data="balanced", max_seq_len=2048, n_tokens=4096)
+    stage = Config(data="fineweb_finemath", max_seq_len=2048, n_tokens=4096)
     first, second = batches(stage, streams, 0, 1, 1)
     assert first.flatten().tolist() == [1, 0, 2, 0, 3, 0, 4, 0] * 256
     assert second.flatten().tolist() == [9, 0] * 1024

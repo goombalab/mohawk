@@ -1,4 +1,4 @@
 LOAD:
 - configs/Llama/1B/hybrid/pipeline.yaml
-PaperConfig:
+PipelineConfig:
   heads: 5

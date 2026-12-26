@@ -1,4 +1,4 @@
 LOAD:
 - configs/Phi/1.5B/hybrid/pipeline.yaml
-PaperConfig:
+PipelineConfig:
   only: matrices

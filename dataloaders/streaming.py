@@ -10,7 +10,7 @@ def documents(name, tokenizer, rank, world_size):
 
     sources = {
         "fineweb": ("HuggingFaceFW/fineweb-edu", "default"),
-        "fineweb4": ("HuggingFaceFW/fineweb-edu", "default"),
+        "fineweb_edu_4plus": ("HuggingFaceFW/fineweb-edu", "default"),
         "math": ("HuggingFaceTB/finemath", "finemath-4plus"),
         "c4": ("allenai/c4", "en"),
         "hermes": ("teknium/OpenHermes-2.5", None),
@@ -20,7 +20,7 @@ def documents(name, tokenizer, rank, world_size):
     while True:
         seen = False
         for row in dataset:
-            if name == "fineweb4" and row["score"] < 4.0:
+            if name == "fineweb_edu_4plus" and row["score"] < 4.0:
                 continue
             if name == "hermes":
                 roles = {"human": "user", "gpt": "assistant"}
@@ -37,7 +37,7 @@ def documents(name, tokenizer, rank, world_size):
 
 
 def packed_tokens(name, tokenizer, rank, world_size):
-    if name == "balanced":
+    if name == "fineweb_finemath":
         # Equal token counts even when document lengths differ.
         streams = [packed_tokens(source, tokenizer, rank, world_size)
                    for source in ("fineweb", "math")]

@@ -1,6 +1,6 @@
 LOAD:
 - configs/Phi/1.5B/base/phi_mamba2.yaml
-PaperConfig:
+PipelineConfig:
   name: phi-mamba
   teacher: microsoft/phi-1_5
   freeze_mlp: false

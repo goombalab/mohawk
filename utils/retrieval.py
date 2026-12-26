@@ -1,7 +1,7 @@
 import torch
 
 
-HEADS_BY_TEACHER = {
+HEAD_RANKINGS = {
     "meta-llama/Llama-3.2-1B-Instruct": [
         (9, 25), (4, 4), (10, 26), (0, 20), (8, 20), (8, 19), (8, 16), (7, 22), (10, 20), (5, 5),
         (7, 13), (11, 8), (1, 28), (4, 26), (5, 18), (5, 31), (0, 7), (3, 29), (10, 9), (6, 31),
@@ -54,7 +54,7 @@ def select_heads(cfg, ranking):
     from copy import deepcopy
 
     model = cfg.ComponentsConfig.MixerModel
-    count = cfg.PaperConfig.heads
+    count = cfg.PipelineConfig.heads
     selected = [tuple(pair) for pair in ranking[:count]]
     if count < 0 or len(set(selected)) != count:
         raise ValueError("Missing or duplicate retrieval heads")

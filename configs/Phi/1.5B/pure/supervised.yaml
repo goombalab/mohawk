@@ -1,4 +1,4 @@
 LOAD:
 - configs/Phi/1.5B/pure/pipeline.yaml
-PaperConfig:
+PipelineConfig:
   only: supervised

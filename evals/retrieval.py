@@ -17,7 +17,7 @@ GROUPS = {
 }
 
 
-def coverage(student, teacher):
+def benchmark_coverage(student, teacher):
     return {name: 100 * sum(student[t] for t in tasks) / sum(teacher[t] for t in tasks)
             for name, tasks in GROUPS.items()}
 
@@ -35,7 +35,7 @@ def examples(tokenizer, samples, seed):
 
 
 @torch.inference_mode()
-def accuracy(model, data):
+def kv_retrieval_accuracy(model, data):
     device = next(model.parameters()).device
     correct = 0
     for ids, start in data:
@@ -46,7 +46,7 @@ def accuracy(model, data):
 
 
 def rank_heads(teacher, data):
-    baseline = accuracy(teacher, data)
+    baseline = kv_retrieval_accuracy(teacher, data)
     scores = []
     for i, layer in enumerate(teacher.model.layers):
         attn = layer.self_attn
@@ -58,7 +58,7 @@ def rank_heads(teacher, data):
 
             handle = attn.o_proj.register_forward_pre_hook(mask)
             try:
-                scores.append((baseline - accuracy(teacher, data), i, h))
+                scores.append((baseline - kv_retrieval_accuracy(teacher, data), i, h))
             finally:
                 handle.remove()
     return sorted(scores, key=lambda row: -row[0])
@@ -90,7 +90,7 @@ def main():
     if args.length is not None:
         print(json.dumps(cache_bytes(cfg, args.length)))
         return
-    source = cfg.PaperConfig.teacher
+    source = cfg.PipelineConfig.teacher
     tokenizer = AutoTokenizer.from_pretrained(source)
     data = list(examples(tokenizer, args.samples, args.seed))
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -99,16 +99,17 @@ def main():
         scores = rank_heads(teacher, data)
         args.rank.write_text(json.dumps([[i, h] for _, i, h in scores]))
         args.rank.with_suffix(".drops.json").write_text(json.dumps(scores))
-    results = {"teacher": accuracy(teacher, data)}
+    results = {"teacher": kv_retrieval_accuracy(teacher, data)}
     del teacher
     if args.checkpoint:
         student = build_n_load_model(args.checkpoint, device=device).model.eval()
-        results["student"] = accuracy(student, data)
+        results["student"] = kv_retrieval_accuracy(student, data)
         if args.teacher_scores and args.student_scores:
             scores = json.loads(args.student_scores.read_text())
             reference = json.loads(args.teacher_scores.read_text())
-            results["coverage"] = coverage(dict(scores, kv=results["student"]),
-                                           dict(reference, kv=results["teacher"]))
+            results["coverage"] = benchmark_coverage(
+                dict(scores, kv=results["student"]), dict(reference, kv=results["teacher"])
+            )
     print(json.dumps(results))
 
 

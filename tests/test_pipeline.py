@@ -11,7 +11,7 @@ from transformers import AutoModelForCausalLM, LlamaConfig, PhiConfig, Qwen2Conf
 
 import run
 from components.registry import Registry
-from distill import papers
+from distill import pipeline
 from generation.generation_mixin import InferenceParams
 from utils.build_model import build_n_load_model
 from utils.config import load_config
@@ -71,7 +71,7 @@ def test_published_shapes_and_schedules(recipe):
 def local_pipeline(recipe, root):
     """Use real HF teachers with three layers, including the 24-to-32 head case."""
     cfg = load_config(f"configs/{recipe}/pipeline.yaml")
-    paper, components = cfg.PaperConfig, cfg.ComponentsConfig
+    pipeline_cfg, components = cfg.PaperConfig, cfg.ComponentsConfig
     model = components.MixerModel
     phi = recipe.startswith("Phi")
     three = recipe == "Llama/3B/pure"
@@ -83,9 +83,9 @@ def local_pipeline(recipe, root):
         head_dim=width // queries, tie_word_embeddings=components.input.tie_embeddings,
         max_position_embeddings=128,
     )
-    paper.teacher = str(root / "base")
-    AutoModelForCausalLM.from_config(teacher).save_pretrained(paper.teacher)
-    for stage in paper.stages:
+    pipeline_cfg.teacher = str(root / "base")
+    AutoModelForCausalLM.from_config(teacher).save_pretrained(pipeline_cfg.teacher)
+    for stage in pipeline_cfg.stages:
         # Two optimizer updates, with accumulation and a partial final SSD chunk.
         stage.effective_batch_size = 2
         stage.max_seq_len = 13
@@ -101,17 +101,17 @@ def local_pipeline(recipe, root):
     model.input.num_attention_heads = 32 if three else 4
     model.input.head_dim = width // model.input.num_attention_heads
     model.input.rope_scaling = None
-    if "heads" in paper:
-        paper.heads = 3
-        paper.ranking = str(root / "heads.json")
-        Path(paper.ranking).write_text("[[0,3],[1,1],[1,2]]")
+    if "heads" in pipeline_cfg:
+        pipeline_cfg.heads = 3
+        pipeline_cfg.ranking = str(root / "heads.json")
+        Path(pipeline_cfg.ranking).write_text("[[0,3],[1,1],[1,2]]")
         model.Blocks = model.Blocks[:1]
     else:
         model.Blocks = model.Blocks[:3]
     for block in model.Blocks:
         block.n_layers = 3 // len(model.Blocks)
         block.input.mlp_intermediate_size = 4 * width
-        if "heads" in paper:
+        if "heads" in pipeline_cfg:
             block.attn_layer.input.head_dim = 8
             layer = block.ssm_layer
         else:
@@ -218,47 +218,47 @@ def test_reject_bad_schedule_before_loading_teachers(field, value, reason, tmp_p
     cfg = load_config("configs/Llama/1B/pure/pipeline.yaml")
     cfg.PaperConfig.stages[0][field] = value
     with pytest.raises(ValueError, match=reason):
-        papers.run([cfg], Namespace(micro_batch=2, output=tmp_path))
+        pipeline.run([cfg], Namespace(micro_batch=2, output=tmp_path))
 
 
 def test_stage_ownership_and_mixer_target(tmp_path, offline):
     args = local_pipeline("Phi/1.5B/hybrid", tmp_path)
     cfg = load_config(args[1])
     teacher = AutoModelForCausalLM.from_pretrained(tmp_path / "base", attn_implementation="eager").eval()
-    student = papers.build_student(cfg)
-    papers.initialize(student, teacher)
+    student = pipeline.build_student(cfg)
+    pipeline.initialize_from_teacher(student, teacher)
     first, retained, last = student.backbone.layers
     assert torch.equal(retained.mixer.self_attn.dense.weight, teacher.model.layers[1].self_attn.dense.weight)
-    assert papers.trainable_layers(student, "matrices", False) == [0, 2]
+    assert pipeline.configure_trainable_layers(student, "matrices", False) == [0, 2]
     assert first.mixer.in_proj.weight.requires_grad
     assert not first.mixer.conv1d.weight.requires_grad
     assert not any(p.requires_grad for p in retained.parameters())
 
-    active = papers.trainable_layers(student, "hstates", False)
+    active = pipeline.configure_trainable_layers(student, "hstates", False)
     assert last.mixer.conv1d.weight.requires_grad
     assert not any(p.requires_grad for p in first.mlp.parameters())
     ids = torch.arange(13)[None]
     # The hidden-state target must be independent of the student's residual MLP.
-    original = papers.align(student, teacher, active, ids, "hstates", 1)
+    original = pipeline.backward_alignment(student, teacher, active, ids, "hstates", 1)
     with torch.no_grad():
         first.mlp.fc2.bias.fill_(50)
-    changed = papers.align(student, teacher, active, ids, "hstates", 1)
+    changed = pipeline.backward_alignment(student, teacher, active, ids, "hstates", 1)
     torch.testing.assert_close(original, changed)
     assert not teacher.model.layers[0].self_attn._forward_hooks
     assert not teacher.model.layers[0]._forward_pre_hooks
     assert all(p.grad is None for p in teacher.parameters())
 
-    papers.trainable_layers(student, "supervised", True)
+    pipeline.configure_trainable_layers(student, "supervised", True)
     assert not first.mlp.fc2.weight.requires_grad
     assert student.backbone.embedding.weight.requires_grad
-    papers.trainable_layers(student, "supervised", False)
+    pipeline.configure_trainable_layers(student, "supervised", False)
     assert all(p.requires_grad for p in student.parameters())
 
 
 def test_teacher_switch_keeps_optimizer_and_schedule(tmp_path, monkeypatch, offline):
     args = local_pipeline("Llama/1B/pure", tmp_path)
     observed = []
-    train = papers.train_phase
+    train = pipeline.train_phase
 
     def observe(student, teacher, active, optimizer, scheduler, *args):
         if not active:
@@ -272,7 +272,7 @@ def test_teacher_switch_keeps_optimizer_and_schedule(tmp_path, monkeypatch, offl
             observed.append((len(teacher.model.layers), optimizer, scheduler, scheduler.last_epoch))
         return train(student, teacher, active, optimizer, scheduler, *args)
 
-    monkeypatch.setattr(papers, "train_phase", observe)
+    monkeypatch.setattr(pipeline, "train_phase", observe)
     monkeypatch.setattr(sys, "argv", ["run.py", *args])
     run.main()
     first, second = observed

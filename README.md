@@ -44,7 +44,7 @@ Use environment variables for credentials instead of hardcoding:
 
 Global runtime defaults live in `configs/management.yaml`.
 
-## Paper pipelines
+## Distillation pipelines
 
 Run from the repository root. Each pipeline initializes the student from the base teacher, trains each objective and writes a full student checkpoint at every phase boundary. The next objective reloads the previous weights strictly. The initial teacher supplies the embedding tying and rotary settings. Subsequent phases preserve those choices. Llamba and retrieval recipes use a learning-rate floor of `1e-8`. Stage 3 keeps its optimizer and scheduler across the Llamba teacher change. Each checkpoint directory contains `config.json` and `pytorch_model.bin`. Keep separate output roots for separate experiments. Repeating a run replaces its checkpoints.
 
@@ -119,11 +119,11 @@ export MOHAWK_TEST_FSDP=1 OMP_NUM_THREADS=1
 python -m coverage erase
 python -m coverage run -m pytest -q tests
 python -m coverage combine
-python -m coverage report -m --include='distill/papers.py,utils/retrieval.py,dataloaders/paper_data.py,evals/retrieval.py,run.py'
+python -m coverage report -m --include='distill/pipeline.py,utils/retrieval.py,dataloaders/streaming.py,evals/retrieval.py,run.py'
 python -m coverage report -m --include='components/*'
 ```
 
-The first report covers the paper runner, input streams, retrieval utilities and CLI. The second shows the model modules exercised by the suite. Neither report measures the whole repository or the optional CUDA kernels.
+The first report covers the distillation pipeline, input streams, retrieval utilities and CLI. The second shows the model modules exercised by the suite. Neither report measures the whole repository or the optional CUDA kernels.
 
 ## Legacy configuration
 

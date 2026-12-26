@@ -4,7 +4,7 @@ import datasets
 import pytest
 import torch
 
-from dataloaders.paper_data import batches, documents
+from dataloaders.streaming import batches, documents
 from utils.config import Config
 
 

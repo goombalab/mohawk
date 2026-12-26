@@ -203,17 +203,17 @@ def load_config(config_path, CONSTANTS={}):
     config = Config.from_dict(config)
     config = interpolate(config, config, CONSTANTS)
     if hasattr(config, "PaperConfig"):
-        paper = config.PaperConfig
-        if hasattr(paper, "heads"):
+        pipeline_cfg = config.PaperConfig
+        if hasattr(pipeline_cfg, "heads"):
             from utils.retrieval import HEADS_BY_TEACHER, select_heads
 
-            if hasattr(paper, "d_state"):
-                config.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state = paper.d_state
-            if hasattr(paper, "ranking"):
-                with open(paper.ranking) as f:
+            if hasattr(pipeline_cfg, "d_state"):
+                config.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state = pipeline_cfg.d_state
+            if hasattr(pipeline_cfg, "ranking"):
+                with open(pipeline_cfg.ranking) as f:
                     ranking = json.load(f)
             else:
-                ranking = HEADS_BY_TEACHER[paper.teacher]
+                ranking = HEADS_BY_TEACHER[pipeline_cfg.teacher]
             select_heads(config, ranking)
     return config
 

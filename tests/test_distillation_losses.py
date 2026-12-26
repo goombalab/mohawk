@@ -4,7 +4,7 @@ import torch
 
 from components.cores.discrete_mamba2_ref import materialize_mixer, ssd_minimal_discrete
 from distill.distill_steps import hstates, matrices, supervised
-from distill.papers import matrix_target
+from distill.pipeline import matrix_target
 
 
 def test_causal_matrix_matches_recurrence_and_gradients():

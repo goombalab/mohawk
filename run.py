@@ -12,7 +12,7 @@ def _help_parser():
         required=True,
         help="Path to a YAML config, or a comma-separated list of YAML configs.",
     )
-    parser.add_argument("--output", help="Parent directory for paper checkpoints")
+    parser.add_argument("--output", help="Parent directory for distillation checkpoints")
     parser.add_argument("--tokens", help="Local packed int64 token tensor instead of streamed data")
     parser.add_argument("--micro-batch", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -29,10 +29,10 @@ def main():
     configs = [load_config(path, {"slurm_job_id": os.getenv("SLURM_JOBID", "0")})
                for path in paths]
     if any("PaperConfig" in cfg for cfg in configs):
-        from distill.papers import run
+        from distill.pipeline import run
 
         if not all("PaperConfig" in cfg for cfg in configs):
-            raise ValueError("Run paper and legacy configs separately")
+            raise ValueError("Run pipeline and legacy configs separately")
         run(configs, args)
     else:
         import utils.set_basic_libraries  # noqa: F401 - initialize the legacy runtime

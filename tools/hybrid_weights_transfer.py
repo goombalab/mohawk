@@ -114,7 +114,7 @@ def main():
     )
     if "PaperConfig" in cfg:
         from transformers import AutoModelForCausalLM
-        from distill.papers import build_student, initialize, save_student
+        from distill.pipeline import build_student, initialize_from_teacher, save_student
         from utils.retrieval import select_heads
 
         if "heads" not in cfg.PaperConfig:
@@ -125,7 +125,7 @@ def main():
             select_heads(cfg, heads)
         teacher = AutoModelForCausalLM.from_pretrained(cfg.PaperConfig.teacher)
         student = build_student(cfg, teacher)
-        initialize(student, teacher)
+        initialize_from_teacher(student, teacher)
         save_student(student, cfg, Path(args.output), 0, False)
         return
     apply_config_env_vars(cfg)

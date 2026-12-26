@@ -1,4 +1,4 @@
-"""Rank-sharded, continuous packed token streams for the published recipes."""
+"""Stream and pack tokenized documents into rank-sharded training batches."""
 import itertools
 
 import torch
@@ -48,11 +48,11 @@ def packed_tokens(name, tokenizer, rank, world_size):
         yield from itertools.chain.from_iterable(documents(name, tokenizer, rank, world_size))
 
 
-def batches(stage, tokenizer, rank, world_size, batch_size, token_file=None, reserve=0):
+def batches(stage, tokenizer, rank, world_size, batch_size, token_file=None, reserved_tokens=0):
     size = batch_size * stage.max_seq_len
     if token_file:
         ids = torch.load(token_file, map_location="cpu", weights_only=True).flatten()
-        ids = ids[reserve * world_size:]
+        ids = ids[reserved_tokens * world_size:]
         if ids.dtype != torch.long or ids.numel() < size * world_size:
             raise ValueError("Local tokens must be int64 with at least one global microbatch")
         usable = (ids.numel() // (size * world_size)) * size * world_size
@@ -66,7 +66,7 @@ def batches(stage, tokenizer, rank, world_size, batch_size, token_file=None, res
         # across the boundary so only the final optimizer step is rounded down.
         budget = stage.n_tokens // (epochs * world_size)
         stream = itertools.chain.from_iterable(
-            itertools.islice(packed_tokens(stage.data, tokenizer, rank, world_size), reserve, reserve + budget)
+            itertools.islice(packed_tokens(stage.data, tokenizer, rank, world_size), reserved_tokens, reserved_tokens + budget)
             for _ in range(epochs)
         )
         for _ in range(stage.n_tokens // (size * world_size)):

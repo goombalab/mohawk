@@ -73,7 +73,6 @@ def init_distributed(backend='nccl', *args, **kwargs):
     os.environ["LOCAL_WORLD_SIZE"] = os.environ.get("LOCAL_WORLD_SIZE", "1")
     os.environ["MASTER_ADDR"] = os.environ.get("MASTER_ADDR", "localhost")
     os.environ["MASTER_PORT"] = os.environ.get("MASTER_PORT", "29500")
-    os.environ['CURL_CA_BUNDLE'] = '' # Disable SSL verification for HTTP requests (for Hugging Face models)
 
     assert all([env_var in os.environ for env_var in REQUIRED_ENV_VARS]), "Distributed environment variables are not set."
 
@@ -87,18 +86,11 @@ def init_distributed(backend='nccl', *args, **kwargs):
     _details = details()
     allow_cpu_training = os.environ.get("MOHAWK_ALLOW_CPU_TRAINING") == "1"
     if not torch.cuda.is_available():
-        if allow_cpu_training and world_size == 1:
-            print(
-                "[DISTRIBUTED] CUDA is unavailable; continuing on CPU because "
-                "MOHAWK_ALLOW_CPU_TRAINING=1 and WORLD_SIZE=1."
-            )
-            yield
-            return
-        raise RuntimeError(
-            "Mohawk training requires CUDA. Use CLI --help, config tests, and CPU-safe "
-            "unit tests on CPU-only machines; run training/eval smoke tests on NVIDIA GPUs."
-        )
-    torch.cuda.set_device(_details["local_rank"] % torch.cuda.device_count())
+        if not allow_cpu_training:
+            raise RuntimeError("Mohawk training requires CUDA or MOHAWK_ALLOW_CPU_TRAINING=1.")
+        backend = "gloo"
+    else:
+        torch.cuda.set_device(_details["local_rank"] % torch.cuda.device_count())
 
     if world_size == 1:
         yield

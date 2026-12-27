@@ -1,5 +1,8 @@
 import json
+import random
+import numpy as np
 import os
+import shutil
 import torch
 
 from safetensors.torch import save_file, load_file
@@ -7,7 +10,42 @@ from transformers import AutoModelForCausalLM, AutoConfig
 from utils.utils import is_valid_hf_model_name, recurrent_fn
 from utils.logging import logger
 from utils.config import Config
+from utils.distributed import global_rank
 from utils.init_weights import init_ssm_from_attention_layer
+
+
+DATALOADER_STATE = ("dataloader_state_dict.pth" if global_rank == 0
+                    else f"dataloader_state_dict.rank{global_rank}.pth")
+
+
+RUNTIME_STATE = f"training_state.rank{global_rank}.pth"
+
+
+def save_training_state(directory, wrapper):
+    """Save rank-local randomness alongside distributed model checkpoints."""
+    algorithm, keys, *tail = np.random.get_state()
+    scaler = getattr(wrapper, "scaler", None)
+    state = dict(python=random.getstate(), numpy=(algorithm, keys.tolist(), *tail),
+                 torch=torch.get_rng_state(), scaler=scaler.state_dict() if scaler is not None else None)
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state()
+    torch.save(state, os.path.join(directory, RUNTIME_STATE))
+
+
+def restore_training_state(directory, wrapper):
+    path = os.path.join(directory, RUNTIME_STATE)
+    if not os.path.isfile(path):
+        logger.warning("Checkpoint has no rank-local RNG or scaler state")
+        return
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    scaler = getattr(wrapper, "scaler", None)
+    if scaler is not None and state["scaler"]:
+        scaler.load_state_dict(state["scaler"])
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state(state["cuda"])
 
 
 def get_model_config(path):
@@ -240,18 +278,19 @@ def _load_standard_weights(model, item, model_dtype):
     
     Args:
         model: Model to load weights into (modified in-place)
-        item: Load config item with path, black_list, white_list, rename, etc.
+        item: Load config item with path or in-memory state_dict, plus key filters and renames.
         model_dtype: Model dtype
     
     Returns:
         tuple: (loaded_keys, missing_keys) - Lists of keys that were loaded and missing
     """
-    if item.path is None:
-        return [], []
-
-    # Get model weights & filter keys
+    source = item.get("path", "in-memory state")
+    weights = item.get("state_dict")
+    if weights is None:
+        weights = get_model_weights(item.path, model_dtype)
+    # Use the same mappings and strictness for checkpoints and in-memory sources.
     model_weights = filter_keys(
-        model_weights=get_model_weights(item.path, model_dtype),
+        model_weights=weights,
         black_list=item.get("black_list", []), 
         white_list=item.get("white_list", None),
         rename=item.get("rename", {}),
@@ -268,22 +307,22 @@ def _load_standard_weights(model, item, model_dtype):
 
     # Log results
     logger.info(
-        f"Succesfully loaded from {item.path}: \
+        f"Succesfully loaded from {source}: \
         \n - Loaded keys: {len(loaded_keys)} \
         \n - Missing keys: {len(result.missing_keys)} \
         \n - Unexpected keys: {len(result.unexpected_keys)} \
         \n - Total model keys: {total_model_keys}"
     )
     logger.debug(
-        f"Successfully loaded the following keys from {item.path}:\n"
+        f"Successfully loaded the following keys from {source}:\n"
         + "\n".join(list(loaded_keys.keys()))
     )
     logger.debug(
-        f"MISSING KEYS: Could not load the following keys from {item.path}\n"
+        f"MISSING KEYS: Could not load the following keys from {source}\n"
         + "\n".join(result.missing_keys)
     )
     logger.debug(
-        f"UNEXPECTED KEYS: The following keys were not expected from {item.path}\n"
+        f"UNEXPECTED KEYS: The following keys were not expected from {source}\n"
         + "\n".join(result.unexpected_keys)
     )
 
@@ -332,10 +371,12 @@ def load_weights(
         assert isinstance(item, dict) or isinstance(item, Config), "item must be a dict or Config."
 
         # Get loader type (default to weights_loader for backward compatibility)
+        if isinstance(item, dict):
+            item = Config(**item)
         loader_type = item.get("type", "weights_loader")
         
         # Skip if path is None (unless it's init_ssm_from_attention which uses path differently)
-        if item.path is None and loader_type != "init_ssm_from_attention":
+        if item.get("path") is None and "state_dict" not in item and loader_type != "init_ssm_from_attention":
             continue
 
         # Handle different loader types
@@ -376,7 +417,7 @@ def save_weights(model_state, tmp_dir, save_dir, opt_state=None, scheduler_state
 
     # Save the config at tmp_dir
     with open(os.path.join(save_dir, "config.json"), "w") as f:
-        f.write(json.dumps(config.to_dict()).replace("\\n", "\n"))
+        json.dump(config.to_dict(), f)
 
     logger.info(f"[TRAINING_WRAPPER] Checkpoint saved successfully at {save_dir}")
     return save_dir
@@ -406,5 +447,5 @@ def _save_dict(state_dict, tmp_dir, save_dir, filename, safe_tensors=True):
 
     # Move to save_dir
     os.makedirs(save_dir, exist_ok=True)
-    os.system(f"mv -f {tmp_dir}/* {save_dir}")
+    shutil.move(os.path.join(tmp_dir, filename), os.path.join(save_dir, filename))
     return save_dir

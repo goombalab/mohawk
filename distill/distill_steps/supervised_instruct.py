@@ -5,21 +5,9 @@ import torch
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
+from components.cores.attention import teacher_options
+from .supervised import cross_entropy, response_inputs
 
-
-@torch.jit.script
-def cross_entropy(
-    student_logits: torch.Tensor,
-    teacher_logits: torch.Tensor,
-    temperature: float,
-) -> torch.Tensor:
-    """
-    Cross-entropy loss.
-    """
-    return torch.nn.functional.cross_entropy(
-        input=student_logits / temperature,
-        target=teacher_logits.softmax(dim=-1),
-    )
 
 def distill_step(
     batch: Dict[str, torch.Tensor],
@@ -47,7 +35,8 @@ def distill_step(
     device = get_device()
     context = batch["input_ids"].to(device)
     response = batch["response_ids"].to(device)
-    vocab_size = cfg.ComponentsConfig.input.vocab_size
+    prompt_mask = batch.get("attention_mask")
+    response_mask = batch.get("response_mask")
     pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
 
     # Teacher forward pass
@@ -58,8 +47,9 @@ def distill_step(
             "max_position_embeddings",
             context.size(1) + generation_max_new_tokens,
         )
-        for sample in context:
-            sample = sample[sample != pad_token_id].unsqueeze(0)
+        for i, sample in enumerate(context):
+            keep = prompt_mask[i].to(device).bool() if prompt_mask is not None else sample != pad_token_id
+            sample = sample[keep].unsqueeze(0)
             max_length = min(sample.size(1) + generation_max_new_tokens, max_positions)
             if max_length <= sample.size(1):
                 raise ValueError(
@@ -77,31 +67,28 @@ def distill_step(
             batch_first=True,
             padding_value=pad_token_id,
         ).to(device)
-        total_ids = torch.cat([context, response], dim=1)
-    elif supervision and not generate:
-        # response supervision comes from the teacher distribution over the response span.
-        total_ids = torch.cat([context, response], dim=1)
-        teacher_logits = teacher_wrapper(input_ids=total_ids, use_cache=False).logits
-        prompt_len = context.size(1)
-        response_len = response.size(1)
-        response = teacher_logits[:, prompt_len - 1:prompt_len - 1 + response_len]
-    else:
-        # keep response as it is
-        total_ids = torch.cat([context, response], dim=1)
 
-    # Student forward pass
-    student_logits = student_wrapper(total_ids).logits
-    prompt_len = context.size(1)
-    response_len = response.size(1)
-    student_logits = student_logits[:, prompt_len - 1:prompt_len - 1 + response_len].reshape(-1, vocab_size)
+        response_mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(row, dtype=torch.bool) for row in generated_responses], batch_first=True
+        )
 
-    # Cross-entropy only on the response part:
+    total_ids, positions, indices, valid = response_inputs(
+        context, response, batch.get("position_ids"), prompt_mask, response_mask
+    )
+    if not valid.any():
+        raise ValueError("Instruction batch has no response tokens")
     if supervision and not generate:
-        supervised_ce = cross_entropy(student_logits, response.reshape(-1, vocab_size), cfg.DistillConfig.temperature)
+        with torch.no_grad():
+            targets = teacher_wrapper(
+                input_ids=total_ids, use_cache=False, **teacher_options(teacher_wrapper, positions)
+            ).logits[indices]
+    student_logits = student_wrapper(total_ids, position_ids=positions).logits[indices]
+    if supervision and not generate:
+        supervised_ce = cross_entropy(student_logits, targets, cfg.DistillConfig.temperature)
     else:
-        supervised_ce = torch.nn.functional.cross_entropy(student_logits.float(), response.reshape(-1))
+        supervised_ce = torch.nn.functional.cross_entropy(student_logits.float(), response[valid])
 
     # Backward pass
-    student_wrapper.backward(supervised_ce)
+    student_wrapper.backward(supervised_ce / cfg.TrainConfig.get("accumulation_steps", 1))
 
     return [torch.exp(supervised_ce).item()]

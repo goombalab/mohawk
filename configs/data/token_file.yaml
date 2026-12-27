@@ -1,0 +1,5 @@
+TrainDataConfig:
+  loaders: [TokenFile, CycleDataLoader, TorchDataLoader]
+  TokenFile: {}
+  CycleDataLoader: {}
+  TorchDataLoader: {batch_size: 1, num_workers: 0}

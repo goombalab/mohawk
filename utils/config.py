@@ -120,8 +120,7 @@ def _load_config(config_path):
     """
     assert os.path.exists(config_path), f"Config file not found: {config_path}"
     with open(config_path, "r") as f:
-        lines = f.readlines()
-    config = yaml.load("".join(lines), Loader=yaml.FullLoader)
+        config = json.load(f) if str(config_path).endswith(".json") else yaml.load(f, Loader=yaml.FullLoader)
     final_config = {}
     for path in config.pop("LOAD", []):
         # if LOAD : _path_ -> load the file (recursively)
@@ -191,18 +190,31 @@ def interpolate(config, _config, CONSTANTS):
     return config
 
 
-def load_config(config_path, CONSTANTS={}):
+def load_config(config_path, CONSTANTS=None, *, resolve=True):
     """
     Load the config file
     """
     # !!load should be a custom tag that nests the loaded config
     def anon(loader, node):
+        if isinstance(node, yaml.MappingNode):
+            options = loader.construct_mapping(node)
+            loaded = _load_config(options["path"])[options["section"]]
+            return {"reset": True, **loaded} if options.get("reset") else loaded
         return _load_config(node.value)
     yaml.add_constructor(u'!load_yaml', anon)
     config = _load_config(config_path)
     config = Config.from_dict(config)
-    config = interpolate(config, config, CONSTANTS)
-    return config
+    return resolve_config(config, CONSTANTS) if resolve else config
+
+
+def resolve_config(config, constants=None):
+    return interpolate(config, config, {"slurm_job_id": "0", **(constants or {})})
+
+
+def compose_config(base, overlay, constants=None):
+    """Merge before resolving references, using the same rules as LOAD."""
+    values = recursive_update(base.to_dict(), overlay.to_dict())
+    return resolve_config(Config.from_dict(values), constants)
 
 
 def recursive_update(state, u):
@@ -213,10 +225,12 @@ def recursive_update(state, u):
     Precedence: u over d
     """
     assert isinstance(state, dict) and isinstance(u, dict), "Both d and u must be dictionaries"
+    if u.get("reset") is True:
+        state = {}
     for k, v in u.items():
         value = state.get(k, None)
         if k == "reset" and v is True:
-            state = {}
+            continue
         elif isinstance(v, dict):
             state[k] = recursive_update(value or {}, v)
         elif isinstance(v, list):
@@ -227,3 +241,26 @@ def recursive_update(state, u):
         else:
             state[k] = v
     return state
+
+
+_MISSING_ENV = object()
+
+
+def apply_env_overrides(env_vars):
+    previous = {}
+    for key, value in env_vars.items():
+        if value is None:
+            continue
+        previous[key] = os.environ.get(key, _MISSING_ENV)
+        if value == "" and previous[key] not in (_MISSING_ENV, ""):
+            continue
+        os.environ[key] = str(value)
+    return previous
+
+
+def restore_env_overrides(previous):
+    for key, value in previous.items():
+        if value is _MISSING_ENV:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value

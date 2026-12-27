@@ -6,33 +6,39 @@ from transformers import AutoModelForCausalLM, LlamaConfig, Qwen2Config
 from components.blocks.DoubleBlock import RetrievalHybridBlock
 from evals.retrieval import GROUPS, benchmark_coverage, cache_bytes, rank_heads
 from utils.config import load_config
-from utils.retrieval import select_heads, transfer_heads
+from utils.retrieval import HEAD_RANKINGS, resolve_heads, select_heads, transfer_heads
 
 
 @pytest.mark.parametrize("family", ["Llama/1B", "Qwen2/1.5B"])
-@pytest.mark.parametrize("count", [0, 5, 10, 20, 30, 40])
-def test_head_budget(family, count):
-    cfg = load_config(f"configs/{family}/hybrid/architecture_{count}.yaml")
-    blocks = cfg.ComponentsConfig.MixerModel.Blocks
-    selected = {(i, head) for i, block in enumerate(blocks) for head in block.heads}
-    assert len(selected) == count
-    assert all(len(b.heads) == b.attn_layer.input.num_attention_heads for b in blocks)
-    if family == "Llama/1B" and count == 10:
-        assert selected == {(9, 25), (4, 4), (10, 26), (0, 20), (8, 20),
-                            (8, 19), (8, 16), (7, 22), (10, 20), (5, 5)}
+def test_head_budgets_preserve_the_ranked_prefix(family):
+    cfg = resolve_heads(load_config(f"configs/{family}/hybrid/pipeline.yaml"))
+    ranking = HEAD_RANKINGS[cfg.TeacherConfig.dir]
+    previous = set()
+    for count in (0, 5, 10, 20, 30, 40):
+        cfg.DistillConfig.heads = count
+        select_heads(cfg, ranking)
+        blocks = cfg.ComponentsConfig.MixerModel.Blocks
+        selected = {(i, head) for i, block in enumerate(blocks) for head in block.heads}
+        assert previous <= selected == set(ranking[:count])
+        assert len(selected) == count
+        assert all(len(b.heads) == b.attn_layer.input.num_attention_heads for b in blocks)
+        previous = selected
+    if family == "Llama/1B":
+        assert set(ranking[:10]) == {(9, 25), (4, 4), (10, 26), (0, 20), (8, 20),
+                                    (8, 19), (8, 16), (7, 22), (10, 20), (5, 5)}
 
 
 @pytest.mark.parametrize("ranking", [[[0, 1]], [[0, 1], [0, 1]], [[0, 2], [16, 0]], [[0, -1], [0, 0]]])
 def test_invalid_ranking(ranking):
-    cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml")
-    cfg.PipelineConfig.heads = 2
+    cfg = resolve_heads(load_config("configs/Llama/1B/hybrid/pipeline.yaml"))
+    cfg.DistillConfig.heads = 2
     with pytest.raises(ValueError):
         select_heads(cfg, ranking)
 
 
 @pytest.mark.parametrize("family,config_cls", [("Llama/1B", LlamaConfig), ("Qwen2/1.5B", Qwen2Config)])
 def test_gqa_transfer_and_single_shared_projection(family, config_cls):
-    cfg = load_config(f"configs/{family}/hybrid/pipeline.yaml")
+    cfg = resolve_heads(load_config(f"configs/{family}/hybrid/pipeline.yaml"))
     block = cfg.ComponentsConfig.MixerModel.Blocks[0]
     block.input.mlp_intermediate_size = 64
     ssm = block.ssm_layer.input
@@ -70,7 +76,7 @@ def test_gqa_transfer_and_single_shared_projection(family, config_cls):
 
 
 def test_cache_accounting_and_group_means():
-    cfg = load_config("configs/Llama/1B/hybrid/arch_10_dstate_8.yaml")
+    cfg = resolve_heads(load_config("configs/Llama/1B/hybrid/arch_10_dstate_8.yaml"))
     state = 502 * 64 * 8 * 2
     kv = 10 * 64 * 4 * 4096
     assert cache_bytes(cfg, 4096) == {"state_bytes": state, "kv_bytes": kv, "total_bytes": state + kv}
@@ -105,8 +111,7 @@ def test_retrieval_cli_scores_and_ranking(tmp_path, monkeypatch, capsys):
     )).eval()
     tokenizer = SimpleNamespace(encode=lambda text: [1, 2] if text.endswith(" ") else [1, 2, 3])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    monkeypatch.setattr(retrieval.AutoTokenizer, "from_pretrained", lambda *args: tokenizer)
-    monkeypatch.setattr(retrieval.AutoModelForCausalLM, "from_pretrained", lambda *args: teacher)
+    monkeypatch.setattr(retrieval, "get_tokenizer", lambda *args: tokenizer)
     monkeypatch.setattr(retrieval, "build_n_load_model", lambda *a, **kw: SimpleNamespace(model=teacher))
     scores = tmp_path / "scores.json"
     scores.write_text(json.dumps({key: 0.5 for tasks in GROUPS.values() for key in tasks}))
@@ -124,3 +129,48 @@ def test_retrieval_cli_scores_and_ranking(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", argv + ["--length", "4096"])
     retrieval.main()
     assert json.loads(capsys.readouterr().out)["kv_bytes"] == 4096 * 10 * 64 * 4
+
+
+def test_retrieval_examples_use_registered_yaml_source(monkeypatch):
+    from types import SimpleNamespace
+    from dataloaders import DATASETS
+    from evals.retrieval import examples
+
+    observed = []
+
+    def source(iterable, num_pairs, seed):
+        observed.append((num_pairs, seed))
+        return ["key 123"]
+
+    tokenizer = SimpleNamespace(encode=lambda text: [1, 2] if text.endswith(" ") else [1, 2, 3, 4])
+    monkeypatch.setitem(DATASETS, "KVRetrieval", source)
+    ids, start = next(examples(tokenizer, 1, 17))
+    assert observed == [(50, 17)]
+    assert ids.tolist() == [1, 2, 3, 4]
+    assert start == 2
+
+
+def test_registered_retrieval_restores_best_score_and_train_mode(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from evals import retrieval
+    from evals.evaluator import Evaluator
+    from utils.config import Config
+
+    monkeypatch.setattr(retrieval, "get_tokenizer", lambda source: None)
+    monkeypatch.setattr(retrieval, "examples", lambda *args: [])
+    scores = iter([0.75, 0.5])
+    monkeypatch.setattr(retrieval, "kv_retrieval_accuracy", lambda model, data: next(scores))
+    cfg = Config(TeacherConfig=Config(dir="local"), EvalConfig=[Config(Evaluation="retrieval", frequency=1)],
+                 ManagementConfig=Config(paths=Config(save_dir=str(tmp_path))))
+    student = SimpleNamespace(config=cfg, model=nn.Linear(1, 1), save_weights=lambda: None)
+    loader = SimpleNamespace(state_dict=lambda: {})
+    first = Evaluator(cfg, loader, student, None)
+    first.set_step(1)
+    assert first.eval()["kv_accuracy"] == 0.75
+    assert student.model.training
+    first.save()
+    cfg.LoadConfig = Config(scheduler=Config(path=str(tmp_path)))
+    resumed = Evaluator(cfg, loader, student, None)
+    resumed.set_step(2)
+    assert resumed.eval()["kv_accuracy"] == 0.5
+    assert resumed.bests[0]["eval_score"] == 0.75

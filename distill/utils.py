@@ -2,12 +2,52 @@ import os
 
 import torch
 from utils.logging import logger
+from utils.distributed import world_size
 from utils.wsd_scheduler import get_wsd_scheduler
 
 try:
     from pl_bolts.optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
 except ModuleNotFoundError:
     LinearWarmupCosineAnnealingLR = None
+
+
+def configure_schedule(train, batch_size, sequence_length):
+    """Derive optimizer steps from global token and batch budgets."""
+    batch = batch_size * world_size
+    if batch <= 0 or train.effective_batch_size <= 0 or train.effective_batch_size % batch:
+        raise ValueError("Effective batch size must be divisible by micro-batch times world size")
+    train.accumulation_steps = train.effective_batch_size // batch
+    tokens_per_step = train.effective_batch_size * sequence_length
+    steps, remainder = divmod(train.n_tokens, tokens_per_step)
+    train.steps = int(steps) + int(bool(remainder and train.get("exact_epochs")))
+    if train.steps < 1:
+        raise ValueError("Token budget smaller than one optimizer step")
+
+
+def phase_end(train, scheduler):
+    """A teacher switch shares one scheduler across two training phases."""
+    return train.steps if train.get("teacher_switch") else scheduler.num_steps
+
+
+def phase_skips(train, scheduler):
+    return getattr(scheduler, "empty_updates", 0) - train.get("previous_empty_updates", 0)
+
+
+def phase_complete(train, scheduler):
+    skipped = phase_skips(train, scheduler) if train.get("exact_epochs") else 0
+    return scheduler.last_epoch + skipped >= phase_end(train, scheduler)
+
+
+def data_metrics(train, scheduler, length):
+    consumed = scheduler.last_epoch + getattr(scheduler, "empty_updates", 0)
+    updates = scheduler.last_epoch + phase_skips(train, scheduler) - (phase_end(train, scheduler) - train.steps)
+    if train.get("exact_epochs"):
+        tokens = min(updates, train.steps) * int(train.n_tokens) // train.steps
+    else:
+        tokens = updates * train.effective_batch_size * length
+    tokens += train.get("previous_tokens", 0)
+    return {"Data/samples_seen": consumed * train.effective_batch_size,
+            "Data/tokens_seen": tokens, "Data/tokens_seen (M)": tokens / 1e6}
 
 
 def setup_scheduler(optimizer, opt_cfg, total_grad_steps):

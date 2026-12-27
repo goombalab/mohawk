@@ -1,39 +1,46 @@
 LOAD:
+- configs/distillation.yaml
 - configs/Llama/8B/bases/llama_mamba2.yaml
-PipelineConfig:
-  min_lr: 1.0e-8
+- configs/data/fineweb_edu_4plus.yaml
+TeacherConfig:
+  dir: meta-llama/Llama-3.1-8B-Instruct
+DistillConfig:
   name: llamba-8b
-  teacher: meta-llama/Llama-3.1-8B-Instruct
-  teacher_switch:
-    mode: plateau
-    interval: 250
-    patience: 3
-    min_delta: 0.001
-    validation_sequences: 4
-  stages:
-  - type: matrices
+Stages:
+- DistillConfig:
+    type: matrices
+    mixer_only: true
+  TeacherConfig: {attn_implementation: eager}
+  TrainConfig:
     n_tokens: 500000000
-    lr: 0.0001
     effective_batch_size: 64
-    data: fineweb_edu_4plus
-    max_seq_len: 2048
-  - type: hstates
-    n_tokens: 5000000000
+  OptimizerConfig:
     lr: 0.0001
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.D"]}
+- DistillConfig:
+    type: hstates
+    mixer_only: true
+  TrainConfig:
+    n_tokens: 5000000000
     effective_batch_size: 128
-    data: fineweb_edu_4plus
-    max_seq_len: 2048
-  - type: supervised
+  OptimizerConfig:
+    lr: 0.0001
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.conv1d.", ".mixer.out_proj.", ".mixer.z_bias", ".mixer.D"]}
+- DistillConfig:
+    type: supervised
+  TrainConfig:
     n_tokens: 5700000000
-    lr: 1.0e-05
     effective_batch_size: 128
-    data: fineweb_edu_4plus
-    max_seq_len: 2048
-  - type: supervised
+    teacher_switch: {mode: plateau, interval: 250, patience: 3, min_delta: 0.001, validation_sequences: 4}
+  OptimizerConfig:
+    lr: 1.0e-05
+- DistillConfig:
+    type: supervised
+  TeacherConfig: {dir: meta-llama/Llama-3.1-70B-Instruct}
+  TrainDataConfig: !load_yaml {path: configs/data/hermes_packed.yaml, section: TrainDataConfig, reset: true}
+  TrainConfig:
     n_tokens: 800000000
-    lr: 1.0e-05
     effective_batch_size: 128
-    data: hermes
     epochs: 4
-    max_seq_len: 4096
-    teacher: meta-llama/Llama-3.1-70B-Instruct
+  OptimizerConfig:
+    lr: 1.0e-05

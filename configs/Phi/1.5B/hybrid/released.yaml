@@ -2,5 +2,5 @@
 LOAD:
 - configs/Phi/1.5B/hybrid/pipeline.yaml
 PhiLayout: {after_first: 5, after_second: 5}
-PipelineConfig:
+DistillConfig:
   name: hybrid-phi-mamba-released

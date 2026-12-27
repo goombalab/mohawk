@@ -1,3 +1,4 @@
+from components.cores.attention import attention_options
 from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
@@ -67,9 +68,11 @@ class Mixer(nn.Module):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
             
-        # Prepare the attention mask
         if attention_mask is None:
-            attention_mask  = self._update_causal_mask(attention_mask, hidden_states, cache_position)
+            options = attention_options(position_ids.expand(hidden_states.size(0), -1), hidden_states.dtype,
+                                        self.model_cfg["_attn_implementation"], past=past_seen_tokens, causal=True)
+            attention_mask = options.pop("attention_mask", None)
+            kwargs.update(options)
 
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -99,41 +102,6 @@ class Mixer(nn.Module):
 
         # assert past_key_value is None, "Past key value is not supported"
         return {"hidden_states": attn_output, "transfer_matrix": attn_weights}
-
-    def _update_causal_mask(self, attention_mask, input_tensor, cache_position):
-        if self.model_cfg["_attn_implementation"] == "flash_attention_2":
-            if attention_mask is not None and 0.0 in attention_mask:
-                return attention_mask
-            return None
-
-        dtype, device = input_tensor.dtype, input_tensor.device
-        min_dtype = torch.finfo(dtype).min
-        sequence_length = input_tensor.shape[1]
-        if hasattr(self.self_attn, "past_key_value"):  # static cache
-            target_length = self.config.max_position_embeddings
-        else:  # dynamic cache
-            target_length = (
-                attention_mask.shape[-1]
-                if isinstance(attention_mask, torch.Tensor)
-                else cache_position[-1] + 1
-            )
-
-        causal_mask = torch.full(
-            (sequence_length, target_length),
-            fill_value=min_dtype,
-            dtype=dtype,
-            device=device,
-        )
-        if sequence_length != 1:
-            causal_mask = torch.triu(causal_mask, diagonal=1)
-        causal_mask *= torch.arange(
-            target_length, device=device
-        ) > cache_position.reshape(-1, 1)
-        causal_mask = causal_mask[None, None, :, :].expand(
-            input_tensor.shape[0], 1, -1, -1
-        )
-
-        return causal_mask
 
     def allocate_inference_cache(self, *args, **kwargs):
         return DynamicCache()

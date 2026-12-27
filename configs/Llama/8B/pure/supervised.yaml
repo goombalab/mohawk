@@ -1,4 +1,0 @@
-LOAD:
-- configs/Llama/8B/pure/pipeline.yaml
-PipelineConfig:
-  only: supervised

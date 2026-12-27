@@ -1,3 +1,4 @@
+import json
 import torch
 
 
@@ -35,7 +36,10 @@ def transfer_heads(block, source, heads):
         raise ValueError("Incompatible teacher attention geometry")
     order = heads + [h for h in range(total) if h not in heads]
     projection = source.o_proj.weight.unflatten(1, (total, width))
-    block.out_proj.weight.copy_(projection[:, order].flatten(1))
+    if block.split_heads:
+        block.out_proj.weight.copy_(projection[:, order].flatten(1))
+    elif heads:
+        block.mixer2.self_attn.o_proj.weight.copy_(projection[:, heads].flatten(1))
     if not heads:
         return
     group = total // source.config.num_key_value_heads
@@ -54,7 +58,7 @@ def select_heads(cfg, ranking):
     from copy import deepcopy
 
     model = cfg.ComponentsConfig.MixerModel
-    count = cfg.PipelineConfig.heads
+    count = cfg.DistillConfig.heads
     selected = [tuple(pair) for pair in ranking[:count]]
     if count < 0 or len(set(selected)) != count:
         raise ValueError("Missing or duplicate retrieval heads")
@@ -71,3 +75,22 @@ def select_heads(cfg, ranking):
         block.attn_layer.input.num_attention_heads = len(block.heads)
         block.attn_layer.input.num_key_value_heads = len(block.heads)
         model.Blocks.append(block)
+
+
+def resolve_heads(config, teacher_dir=None):
+    distill = config.get("DistillConfig")
+    if distill and "heads" in distill:
+        model = config.ComponentsConfig.MixerModel
+        if len(model.Blocks) == model.input.n_layer and all("heads" in block for block in model.Blocks):
+            if sum(len(block.heads) for block in model.Blocks) != distill.heads:
+                raise ValueError("Saved retrieval heads do not match configured count")
+            return config
+        if "d_state" in distill:
+            config.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state = distill.d_state
+        if "ranking" in distill:
+            with open(distill.ranking) as f:
+                ranking = json.load(f)
+        else:
+            ranking = HEAD_RANKINGS[teacher_dir or config.TeacherConfig.dir]
+        select_heads(config, ranking)
+    return config

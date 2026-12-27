@@ -1,14 +1,17 @@
 """KV head ablation and the two retrieval-aware benchmark group means."""
 import argparse
 import json
+from itertools import islice
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from dataloaders.DataGenerators.KVRetrieval import KVRetrieval
-from utils.build_model import build_n_load_model
+from dataloaders import setup_dataloader
+from utils.build_model import build_n_load_model, get_tokenizer
+from utils.retrieval import resolve_heads
 from utils.config import load_config
+from utils.distributed import get_device
+from evals.eval_api import EvalAPI
 
 
 GROUPS = {
@@ -23,26 +26,53 @@ def benchmark_coverage(student, teacher):
 
 
 def examples(tokenizer, samples, seed):
-    # Use the same examples for every ablation. Qwen can split a number into digits.
-    source = KVRetrieval(num_pairs=50, seed=seed)
-    for _ in range(samples):
-        prefix, answer = source.generate_example().rsplit(" ", 1)
-        prompt = tokenizer.encode(prefix + " ")
-        ids = tokenizer.encode(prefix + " " + answer)
-        if ids[:len(prompt)] != prompt:
-            raise ValueError("Tokenizer merged the answer with the prompt")
-        yield torch.tensor(ids), len(prompt)
+    data = load_config("configs/data/kv_retrieval.yaml", resolve=False).TrainDataConfig
+    data.Tokenize.tokenizer = tokenizer
+    data.KVRetrieval.seed = seed
+    data.Tokenize.collate_type = "kv_retrieval"
+    loader = setup_dataloader(data)
+    try:
+        yield from islice(loader, samples)
+    finally:
+        loader.close()
 
 
 @torch.inference_mode()
 def kv_retrieval_accuracy(model, data):
-    device = next(model.parameters()).device
+    module = model if isinstance(model, torch.nn.Module) else model.model
+    device = next(module.parameters()).device
     correct = 0
     for ids, start in data:
         ids = ids.to(device)
         logits = model(input_ids=ids[None, :-1], use_cache=False).logits
         correct += int(torch.equal(logits[0, start-1:].argmax(-1), ids[start:]))
     return correct / len(data)
+
+
+class evaluator(EvalAPI):
+    """Evaluate the same KV prompts during training and standalone scoring."""
+
+    def __init__(self, cfg, samples=1000, seed=42, name="retrieval", **kwargs):
+        super().__init__(name=name, **kwargs)
+        if samples < 1:
+            raise ValueError("Retrieval evaluation requires at least one sample")
+        tokenizer = get_tokenizer(cfg.TeacherConfig.dir)
+        self.data = list(examples(tokenizer, samples, seed))
+
+    def is_better(self, current_best, new):
+        return new["eval_score"] > current_best["eval_score"]
+
+    def __call__(self, wrapper_model, **kwargs):
+        model = wrapper_model.model
+        training = model.training
+        model.eval()
+        try:
+            # Training wrappers own autocast and distributed forward calls.
+            forward = wrapper_model if callable(wrapper_model) else model
+            score = kv_retrieval_accuracy(forward, self.data)
+        finally:
+            model.train(training)
+        return {"eval_score": score, "kv_accuracy": score}
 
 
 def rank_heads(teacher, data):
@@ -86,24 +116,23 @@ def main():
     parser.add_argument("--student-scores", type=Path)
     parser.add_argument("--teacher-scores", type=Path)
     args = parser.parse_args()
-    cfg = load_config(args.config)
+    cfg = resolve_heads(load_config(args.config))
     if args.length is not None:
         print(json.dumps(cache_bytes(cfg, args.length)))
         return
-    source = cfg.PipelineConfig.teacher
-    tokenizer = AutoTokenizer.from_pretrained(source)
-    data = list(examples(tokenizer, args.samples, args.seed))
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    teacher = AutoModelForCausalLM.from_pretrained(source).to(device).eval()
+    source = cfg.TeacherConfig.dir
+    evaluation = evaluator(cfg, samples=args.samples, seed=args.seed)
+    device = get_device()
+    teacher = build_n_load_model(source, device=device)
     if args.rank:
-        scores = rank_heads(teacher, data)
+        scores = rank_heads(teacher.model.eval(), evaluation.data)
         args.rank.write_text(json.dumps([[i, h] for _, i, h in scores]))
         args.rank.with_suffix(".drops.json").write_text(json.dumps(scores))
-    results = {"teacher": kv_retrieval_accuracy(teacher, data)}
+    results = {"teacher": evaluation(teacher)["kv_accuracy"]}
     del teacher
     if args.checkpoint:
-        student = build_n_load_model(args.checkpoint, device=device).model.eval()
-        results["student"] = kv_retrieval_accuracy(student, data)
+        student = build_n_load_model(args.checkpoint, device=device)
+        results["student"] = evaluation(student)["kv_accuracy"]
         if args.teacher_scores and args.student_scores:
             scores = json.loads(args.student_scores.read_text())
             reference = json.loads(args.teacher_scores.read_text())

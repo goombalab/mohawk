@@ -1,20 +1,26 @@
 LOAD:
+- configs/distillation.yaml
 - configs/Qwen2/1.5B/hybrid/retrieval.yaml
-PipelineConfig:
-  min_lr: 1.0e-8
+- configs/data/fineweb_finemath.yaml
+TeacherConfig:
+  dir: Qwen/Qwen2.5-1.5B-Instruct
+DistillConfig:
   name: retrieval-qwen
-  teacher: Qwen/Qwen2.5-1.5B-Instruct
   heads: 10
-  stages:
-  - type: hstates
+Stages:
+- DistillConfig:
+    type: hstates
+    mixer_only: true
+  TrainConfig:
     n_tokens: 5000000000
+    effective_batch_size: 128
+  OptimizerConfig:
     lr: 0.0001
-    effective_batch_size: 128
-    data: fineweb_finemath
-    max_seq_len: 2048
-  - type: supervised
+    optimize_weights: {white_list: [".mixer1."]}
+- DistillConfig:
+    type: supervised
+  TrainConfig:
     n_tokens: 7000000000
-    lr: 1.0e-05
     effective_batch_size: 128
-    data: fineweb_finemath
-    max_seq_len: 2048
+  OptimizerConfig:
+    lr: 1.0e-05

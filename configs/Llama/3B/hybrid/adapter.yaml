@@ -4,7 +4,7 @@ LOAD:
 
 DistillConfig:
   name: ${ARCH_NAME}-${SSM_MIXER}-Adapter
-BLOCK_NAME: RetrievalHybridBlock
+BLOCK_NAME: DoubleBlockAdapter
 BLOCK_INPUT: {resid_dropout: 0.0, mlp_intermediate_size: 8192, mlp_act_fn: 'silu'}
 SSM_MIXER: DiscreteMamba2
 SSM_INPUT: {

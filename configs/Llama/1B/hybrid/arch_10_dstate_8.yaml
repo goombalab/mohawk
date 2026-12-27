@@ -1,3 +1,2 @@
-LOAD: [configs/Llama/1B/hybrid/architecture_10.yaml]
-PipelineConfig:
-  d_state: 8
+LOAD: [configs/Llama/1B/hybrid/pipeline.yaml]
+DistillConfig: {heads: 10, d_state: 8}

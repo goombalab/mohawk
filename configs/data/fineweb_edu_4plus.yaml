@@ -1,0 +1,8 @@
+LOAD: [configs/data/fineweb_edu.yaml]
+TrainDataConfig:
+  loaders: [CycleDataLoader, PackingDataLoader, TorchDataLoader]
+  HFDataset: {streaming: true, checkpointable: true, name: default, min_score: 4.0}
+  Tokenize: {continuous: true}
+  CycleDataLoader: {}
+  PackingDataLoader: {continuous: true, max_seq_len: 2048}
+  TorchDataLoader: {batch_size: 1, num_workers: 0}

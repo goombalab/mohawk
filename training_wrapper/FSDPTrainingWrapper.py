@@ -4,19 +4,11 @@ import torch
 import torch.distributed as torch_dist
 import torch.distributed.fsdp as fsdp_module
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
-    CheckpointImpl,
-    apply_activation_checkpointing,
-    checkpoint_wrapper,
-)
-
-from distill.utils import setup_optimizer, setup_scheduler, setup_gradients, load_scheduler
-from utils.distributed import barrier, is_master, local_rank, world_size
+from utils.distributed import get_device, barrier, is_master, local_rank, world_size
 from utils.logging import logger
 
 from .BaseTrainingWrapper import BaseTrainingWrapper
 from utils.weights_utils import save_weights
-import os
 
 
 class FSDPTrainingWrapper(BaseTrainingWrapper):
@@ -28,6 +20,8 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         model_dtype: str = "float32",
         weights_from_rank0: bool = False,
         cpu_offload: bool = False,
+        sharding_strategy: str = "HYBRID_SHARD",
+        activation_checkpointing: bool = True,
         *args,
         **kwargs,
     ):
@@ -50,7 +44,7 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         # 2. Compile model (before FSDP, after setup_gradients)
         self._compile_model()
         # 3. setup FSDP
-        self._model = self._setup_fsdp()
+        self._model = self._setup_fsdp(sharding_strategy, activation_checkpointing and self.mode == "train")
         # 4. setup train mode
         if self.mode == "train":
             self._setup_train_mode()
@@ -86,44 +80,17 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         return self._model.generate(*args, **kwargs)
 
     def no_sync(self):
+        # Mixer alignment backpropagates one layer at a time. FSDP cannot flush
+        # pending full gradients for layers absent from the next backward graph.
+        # Accumulate reduced shards instead, retaining no_sync for full forwards.
+        if self.config.DistillConfig.get("mixer_only"):
+            return super().no_sync()
         if isinstance(self._model, FSDP):
             if not getattr(self, "_logged_no_sync", False):
                 logger.info("[TRAINING_WRAPPER] Using FSDP no_sync for gradient accumulation.")
                 self._logged_no_sync = True
             return self._model.no_sync()
         return super().no_sync()
-
-    def backward(self, loss):
-        """
-        Backward pass with the loss
-        """
-        loss.backward()
-        # Gradient Clipping (need to mind)
-        # self._model.clip_grad_norm_(max_norm=1.0)
-
-    def step(self):
-        """
-        Step the optimizer and scheduler.
-        """
-        assert not self.mode == "inference", "Cannot step optimizer in inference mode."
-        # Optimizer step
-        self.optimizer.step()
-        # clean up and step
-        self.optimizer.zero_grad()
-        self.scheduler.step()
-        return
-    
-    def _setup_gradients(self):
-        """
-        Setup gradients for the model.
-        """
-        logger.info("[TRAINING_WRAPPER] Setting up gradients.")
-        if self.mode == "train":
-            setup_gradients(self._model, self.config.OptimizerConfig)
-        elif self.mode == "inference":
-            self._model.requires_grad_(False)
-        else:
-            raise ValueError(f"Invalid mode: {self.mode}")
 
     def _compile_model(self):
         """
@@ -163,17 +130,13 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                     )
 
 
-    def _setup_fsdp(self):
+    def _setup_fsdp(self, sharding_strategy, activation_checkpointing):
         assert torch_dist.is_initialized(), "Distributed environment not initialized."
         assert hasattr(self, "_model"), "Model not initialized."
-        activation_checkpointing = self.config.TrainConfig.get("activation_checkpointing", True)
-        sharding_strategy = self.config.TrainConfig.get(
-            "sharding_strategy", "HYBRID_SHARD"
-        )
         kwargs = {}
 
         # DEVICE ID:
-        kwargs["device_id"] = torch.cuda.current_device()
+        kwargs["device_id"] = get_device()
         
         # SHARDING STRATEGY:
         kwargs["sharding_strategy"] = fsdp_module.ShardingStrategy[sharding_strategy]
@@ -199,11 +162,11 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         else:
             layers = None
 
-        block_cls = layers[0].__class__ if layers else None
-        if block_cls is not None:
+        layers = tuple(layers or ())  # FSDP replaces entries in the original ModuleList.
+        if layers:
             kwargs["auto_wrap_policy"] = partial(
                 fsdp_module.wrap.transformer_auto_wrap_policy,
-                transformer_layer_cls={block_cls},
+                transformer_layer_cls={type(layer) for layer in layers},
             )
         else:
             logger.warning(
@@ -222,24 +185,13 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         kwargs["use_orig_params"] = self.use_orig_params
         
         if self.weights_from_rank0:
-            # SYNC MODULE STATES
-            # If True, then each FSDP module will broadcast module parameters and buffers from rank 0 
-            # to ensure that they are replicated across ranks (adding communication overhead to this constructor). 
-            # This can help load state_dict checkpoints via load_state_dict in a memory efficient way. 
-            kwargs["sync_module_states"] = True
+            if torch.cuda.is_available():
+                kwargs["sync_module_states"] = True
+            else:
+                with torch.no_grad():
+                    for tensor in (*self._model.parameters(), *self._model.buffers()):
+                        torch_dist.broadcast(tensor, src=0)
 
-            # PARAM INIT FN
-            # If provided, this function will be called on each parameter of the module after the module is replicated.
-            # This can be useful for initializing parameters if not all ranks are intialized.
-            def init_fn(x: torch.nn.Module):
-                if local_rank != 0:
-                    device = torch.cuda.current_device()
-                    return x.to_empty(device=device, recurse=False)
-                else:
-                    return x
-            kwargs["param_init_fn"] = init_fn
-            # kwargs["param_init_fn"] = lambda x: x.to_empty(device=torch.cuda.current_device(), recurse=False) if local_rank != 0 else x
-        
         # CPU OFFLOAD
         if self.cpu_offload:
             kwargs["cpu_offload"] = fsdp_module.CPUOffload(offload_params=True)
@@ -247,23 +199,8 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         # SET FSDP
         self._model = FSDP(module=self._model, **kwargs)
 
-        # ACTIVATION CHECKPOINTING
-        if activation_checkpointing and block_cls is not None:
-            non_reentrant_wrapper = partial(
-                checkpoint_wrapper,
-                offload_to_cpu=False,
-                checkpoint_impl=CheckpointImpl.NO_REENTRANT,
-            )
-            apply_activation_checkpointing(
-                self._model,
-                checkpoint_wrapper_fn=non_reentrant_wrapper,
-                check_fn=lambda submodule: isinstance(submodule, block_cls),
-            )
-        elif activation_checkpointing:
-            logger.warning(
-                "[TRAINING_WRAPPER] activation_checkpointing requested but no "
-                "block class was inferred; skipping."
-            )
+        if activation_checkpointing:
+            self._checkpoint_layers(layers)
 
         # Support FSDP generation:
         FSDP._sample = lambda self, *args, **kwargs: type(self.module)._sample(self, *args, **kwargs)
@@ -285,40 +222,19 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         assert isinstance(self._model, FSDP), "Optimizer must be initialized *AFTER* FSDP setup."
         # Set model to train mode
         self._model.train()
-        # setup optimizer and scheduler
-        # NOTE: Optimizer MUST be initialized AFTER model and parallelism are set
-        total_grad_steps = int(self.config.TrainConfig["n_batches"] / self.config.TrainConfig["accumulation_steps"])        
-        self.optimizer = setup_optimizer(self._model, self.config.OptimizerConfig)
-        self.scheduler = setup_scheduler(self.optimizer, self.config.OptimizerConfig, total_grad_steps)
+        self._setup_optimizer()
 
-        load_cfg = getattr(self.config, "LoadConfig", None)
-        if load_cfg is None:
-            return
-        if hasattr(load_cfg, "optimizer"):
-            path = load_cfg.optimizer.path
-            full_osd = torch.load(f=os.path.join(path, "optimizer.pth"), map_location="cpu") if local_rank == 0 else None
-            sharded_osd = FSDP.scatter_full_optim_state_dict(full_osd, self._model)
-            self.optimizer.load_state_dict(sharded_osd)
-        if hasattr(load_cfg, "scheduler"):
-            scheduler_state = load_scheduler(load_cfg.scheduler)
-            configured_num_steps = self.scheduler.num_steps
-            self.scheduler.load_state_dict(scheduler_state)
-            if self.scheduler._step_count > configured_num_steps:
-                raise ValueError(
-                    f"Loaded scheduler step {self.scheduler._step_count} exceeds "
-                    f"configured total steps {configured_num_steps}."
-                )
-            self.scheduler.num_steps = configured_num_steps
-
-        # FSDP.scatter_full_optim_state_dict(self.optimizer, self._model)
+    def _restore_optimizer(self, path):
+        state = torch.load(path, map_location="cpu", weights_only=True) if is_master else None
+        self.optimizer.load_state_dict(FSDP.scatter_full_optim_state_dict(state, self._model))
 
     def save_weights(self):
         """
         ALL PROCESSES MATERIALIZE WEIGHTS
         ONLY MASTER SAVES WEIGHTS
         """
-        full_state_config = fsdp_module.FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-        full_optim_config = fsdp_module.FullOptimStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        full_state_config = fsdp_module.FullStateDictConfig(offload_to_cpu=torch.cuda.is_available(), rank0_only=True)
+        full_optim_config = fsdp_module.FullOptimStateDictConfig(offload_to_cpu=torch.cuda.is_available(), rank0_only=True)
         barrier()
         with FSDP.state_dict_type(
             module=self._model,
@@ -365,7 +281,7 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                 return None
         else:
             # Handle non-tensor data types
-            lst = [None] * world_size if local_rank == 0 else None
+            lst = [None] * world_size if is_master else None
             torch_dist.gather_object(value, lst, dst=0)
             if local_rank == 0:
                 return lst  # Rank 0 gets a list of all values

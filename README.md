@@ -46,7 +46,7 @@ Global runtime defaults live in `configs/management.yaml`.
 
 ## Distillation pipelines
 
-Run from the repository root. Each pipeline initializes the student from the base teacher, trains each objective and writes a full student checkpoint at every phase boundary. The next objective reloads the previous weights strictly. The initial teacher supplies the embedding tying and rotary settings. Subsequent phases preserve those choices. Llamba and retrieval recipes use a learning-rate floor of `1e-8`. Stage 3 keeps its optimizer and scheduler across the Llamba teacher change. Each checkpoint directory contains `config.json` and `pytorch_model.bin`. Keep separate output roots for separate experiments. Repeating a run replaces its checkpoints.
+Run from the repository root. Each pipeline initializes the student from the base teacher, trains each objective and writes a full student checkpoint at every phase boundary. The next objective reloads the previous weights strictly. The initial teacher supplies the embedding tying and rotary settings. Subsequent phases preserve those choices. Llamba and retrieval recipes use a learning-rate floor of `1e-8`. Stage 3 keeps its optimizer and scheduler across the Llamba teacher change. Each stage saves `config.json`, `model.safetensors`, `optimizer.pth`, `scheduler.pth` and `dataloader_state_dict.pth`. Keep separate output roots for separate experiments. Repeating a run replaces its checkpoints.
 
 | Recipe under `configs/` | Matrix tokens | Mixer output tokens | Logit tokens |
 |---|---:|---:|---:|
@@ -64,22 +64,46 @@ torchrun --standalone --nproc-per-node=8 run.py \
   --config configs/Llama/1B/pure/pipeline.yaml --output runs/experiment-1
 ```
 
-Use a Slurm allocation sized for the student, teacher, data and checkpoints. Multi-process runs use FSDP. CUDA enables BF16 autocast. CPU works for small local runs. The default microbatch is one sequence per rank. The global batch must be divisible by the microbatch times the number of ranks. Training rounds each budget down to whole optimizer steps. For an offline token stream, pass `--tokens /path/to/tokens.pt` with a contiguous int64 token tensor saved by PyTorch. The tensor is cycled and shared across stages in this mode. Teachers must be available locally or through Hugging Face, including access to the 70B teacher for Llamba.
+Use a Slurm allocation sized for the student, teacher, data and checkpoints. Multi-process runs default to FSDP. Set `wrapper_type: ddp` in `TrainConfig` or `TeacherConfig` for replication. CUDA enables BF16 autocast. Set `MOHAWK_ALLOW_CPU_TRAINING=1` for small CPU runs. The default microbatch is one sequence per rank. The global batch must be divisible by the microbatch times the number of ranks. Training rounds each budget down to whole optimizer steps. For an offline token stream, pass `--tokens /path/to/tokens.pt` with a contiguous int64 token tensor saved by PyTorch. The tensor is cycled and shared across stages in this mode. Teachers must be available locally or through Hugging Face, including access to the 70B teacher for Llamba.
 
-To train one objective at a time, select `matrices.yaml`, `hstates.yaml` or `supervised.yaml` in the same directory and keep the same output root. A comma-separated list runs the requested configs in order. Individual stages require the previous stage's checkpoint. There is no mid-stage optimizer resume. `adapter.yaml` selects hybrid hidden-state alignment only. The other experimental base configs use the legacy runner.
+All recipes use the same trainer. Each entry under `Stages` overrides the shared config sections for one phase. Use `--stage matrices`, `--stage hstates` or `--stage supervised` with the same recipe and output root to run one objective. A later objective requires the preceding checkpoint. Comma-separated configs run in order. The original `adapter.yaml` recipes retain 20 Llama and 40 Qwen attention heads.
+
+### Data loading
+
+`setup_dataloader(TrainDataConfig)` builds the YAML chain. Hugging Face Datasets reads Hub and local JSON sources and handles filtering, shuffling and sharding. Tokenization, packing and padding run lazily. Put `TorchDataLoader` last and set `num_workers` there. With multiple workers, TorchData tracks prefetched batches. Use `TorchDataLoader.prefetch_factor` to control prefetching. Legacy `AggregationDataLoader` entries still load buffered checkpoints and otherwise pass samples through.
+
+`Tokenize.batch_size` controls tokenizer throughput. Set the training microbatch size on `TorchDataLoader`. When a packer follows chat tokenization, it receives the full conversations and uses `PackingDataLoader.max_seq_len` to split blocks. Unpacked batches use the configured padding or tokenizer length. Masks distinguish padding from real EOS tokens even if they share an ID.
+
+For assistant-only logit distillation, set `assistant_only_loss: true` in the chat stage's `TrainDataConfig.Tokenize` section. For example, in `configs/data/hermes_packed.yaml` use
+
+```yaml
+  Tokenize: {continuous: true, assistant_only_loss: true}
+```
+
+The default is full-sequence loss. With this option, the `supervised` objective averages loss over assistant targets across all accumulated batches and ranks. System and user messages still provide context. The mask follows the template's Jinja generation blocks when present. A fast tokenizer maps the generated spans to tokens. For templates without generation blocks, it maps assistant message content instead. If a token contains both reply text and non-whitespace prompt text, it is excluded from loss. Both `conversation` and `instruction` chat formats are supported. Raw `--tokens` files lack role information. Keep the setting unchanged when resuming a packed checkpoint.
+
+Packed chats reset positions at each conversation, including in continuous packing. The teacher, retained attention layers and recurrent layers respect those boundaries. When a reply spans blocks, the final logit in the first block predicts the first token in the next one. This uses each source token once and never predicts across document boundaries. Multi-epoch streaming stages spread the final partial update across the configured steps with right padding. When an exact token budget is requested for unpacked chat, the loader uses isolated packing in place of fixed padding so only real tokens count toward the budget. Empty updates consume data without advancing the learning rate or evaluation schedule or adding another epoch. Training stops with an error after 1,000 consecutive empty updates by default, configurable through `TrainConfig.max_empty_updates`.
+
+Python callers should import `setup_dataloader` from `dataloaders`. The YAML names are stable, including `Tokenize` and `TokenizedDataLoader`. The former `DataGenerators` and `DataWrappers` module paths have been retired. For local MosaicML C4 shards, `C4DataLoader` still requires the optional `streaming` package. The standard C4 recipe uses Hugging Face.
+
+For mixtures, put one unbatched chain per source in `train_data_configs`. Round-robin ratios count outputs of those chains. Packing each branch to the same length before mixing gives exact token ratios. Sequential mixing drains each branch or rotates after `max_samples`.
+
+When stages share a shuffled validation source, keeping the same worker count avoids extra work. If counts differ, the packer identifies the validation prefix before worker sharding and excludes matching tokenized document prefixes in each worker, including duplicates.
+
+To resume a phase, use the checkpoint's `config.json` as a standalone config. Set `LoadConfig.model` to a list containing `{path: /path/to/checkpoint}`. Set each of `LoadConfig.optimizer`, `LoadConfig.scheduler` and `LoadConfig.dataloader` to `{path: /path/to/checkpoint}`. Keep the data order, worker count, batch size and world size unchanged. Each rank saves its own data cursor, unfinished packs and position in mixed sources. New checkpoints also save per-rank Python, NumPy, PyTorch and CUDA RNG states and the AMP scaler. Older checkpoints without these files cannot restore stochastic operations exactly. Unfiltered, unshuffled streams use native Hugging Face checkpoints. For filtered or shuffled streams, each worker replays consumed documents from the current pass before tokenization to avoid skipped rows and recover the shuffle buffer. This can slow down resumes late in a long pass. Checkpoints made with the previous window shuffle cannot restore the same data order. Omit `LoadConfig.dataloader` to restart the data stream when using those weights. Multi-worker loaders use TorchData snapshots to account for prefetch. New chat checkpoints save buffered rows and validate tokenization and packing settings. You can change the tokenizer batch size on resume if `Tokenize.drop_last` is off. To change the chat template, packing mode or length, start a new stream.
 
 ### Method and interpretation
 
-- [MOHAWK §§4–5 and Appendix A](https://arxiv.org/pdf/2408.10189) uses C4 English at length 2048. Matrix alignment matches causal mixing matrices using Frobenius distance. Hidden alignment compares student mixer outputs with teacher attention outputs before residual and MLP addition. Both use the teacher's input to the layer. Hybrid Phi retains layers 5, 12, 17 and 23 in one-based numbering for the paper. The [GoombaLab release](https://huggingface.co/goombalab/Hybrid-Phi-Mamba/blob/main/config.json) uses 5, 11, 17 and 23. Select `released.yaml` for that layout. It trains from the Phi teacher in its own output directory. For individual stages, load `released.yaml` and set `PipelineConfig.only` to the desired stage. The paper specifies 5B total for this hybrid. We keep the first two pure-stage budgets and assign the remaining tokens to logit distillation. Set `freeze_mlp: true` to freeze MLPs during that stage.
+- [MOHAWK §§4–5 and Appendix A](https://arxiv.org/pdf/2408.10189) uses C4 English at length 2048. Matrix alignment matches causal mixing matrices using Frobenius distance. Hidden alignment compares student mixer outputs with teacher attention outputs before residual and MLP addition. Both use the teacher's input to the layer. Hybrid Phi retains layers 5, 12, 17 and 23 in one-based numbering for the paper. The [GoombaLab release](https://huggingface.co/goombalab/Hybrid-Phi-Mamba/blob/main/config.json) uses 5, 11, 17 and 23. Select `released.yaml` for that layout. It trains from the Phi teacher in its own output directory. For individual stages, pass `--stage` with `released.yaml`. The paper specifies 5B total for this hybrid. We keep the first two pure-stage budgets and assign the remaining tokens to logit distillation. Set `OptimizerConfig.optimize_weights.black_list` to `[".mlp."]` to freeze MLPs during that stage.
 - [Llamba §§3–4](https://arxiv.org/pdf/2502.14458) uses FineWeb-Edu with score at least 4.0. The authors describe switching to 70B at saturation. The last 800M tokens use OpenHermes 2.5 at length 4096, restarting every 200M tokens for four epochs. The switch settings and 3B alignment rule below are implementation choices.
-- [Retrieval-aware distillation §§4–5 and Appendix A](https://arxiv.org/pdf/2602.11374) uses equal token counts from FineWeb-Edu and FineMath-4Plus. The paper gives 12B total. We retain the repository's 5B alignment budget and assign 7B to distillation. Retained projections stay fixed during alignment. All parameters train during logit distillation. Set the supervised stage's `teacher` field to `meta-llama/Llama-3.1-8B-Instruct` for the larger Llama teacher variant.
+- [Retrieval-aware distillation §§4–5 and Appendix A](https://arxiv.org/pdf/2602.11374) uses equal token counts from FineWeb-Edu and FineMath-4Plus. The paper gives 12B total. We retain the repository's 5B alignment budget and assign 7B to distillation. Retained projections stay fixed during alignment. All parameters train during logit distillation. Set the supervised stage's `TeacherConfig.dir` field to `meta-llama/Llama-3.1-8B-Instruct` for the larger Llama teacher variant.
 - Each retained head consumes one slot. Within a layer, retained attention heads come first and recurrent heads fill the remaining slots. We permute teacher output columns accordingly, match the attention statistics to the recurrent output, concatenate and project once. Old additive-adapter checkpoints are incompatible. Appendix A.4 lists 492 SSM heads with 10 attention heads. The implemented replacement rule yields 502 SSM heads out of 512 total. The memory calculation below uses actual layer counts and excludes convolution buffers, model parameters and temporary allocations.
 
 ### Llamba teacher switching
 
-The 1B, 3B and 8B recipes use `PipelineConfig.teacher_switch.mode: plateau`. During FineWeb logit distillation the student is evaluated against the initial teacher every `interval` optimizer steps (250). Validation uses the first `validation_sequences` sequences per rank (4) from the same source. Training skips that prefix in all stages reading that source, including stages sharing a local token file. Keep the world size and data order fixed between stages to preserve the split.
+The 1B, 3B and 8B recipes use `TrainConfig.teacher_switch.mode: plateau`. During FineWeb logit distillation the student is evaluated against the initial teacher every `interval` optimizer steps (250). Validation uses the first `validation_sequences` sequences per rank (4) from the same source. Training skips that prefix in all stages reading that source, including stages sharing a local token file. Keep the world size and data order fixed between stages to preserve the split.
 
-The first check sets the baseline. If mean validation cross-entropy across ranks fails to beat the best accepted score by more than `min_delta` (0.001) for `patience` consecutive checks (3), the next update uses the larger teacher. The checkpoint records the early boundary in `PipelineConfig.switch_step`. FineWeb continues with the same stream, optimizer and learning-rate schedule. If saturation is never detected, the switch happens at the OpenHermes boundary. Schedules too short for a baseline and the required checks skip validation. Set `mode: fixed` to always switch at OpenHermes without reserving data.
+Set `save_best` and `save_latest` under `teacher_switch` to enable periodic validation checkpoints. The first check sets the baseline. If mean validation cross-entropy across ranks fails to beat the best accepted score by more than `min_delta` (0.001) for `patience` consecutive checks (3), the next update uses the larger teacher. The checkpoint records the early boundary in `TrainConfig.switch_step`. FineWeb continues with the same stream, optimizer and learning-rate schedule. If saturation is never detected, the switch happens at the OpenHermes boundary. Schedules too short for a baseline and the required checks skip validation. Set `mode: fixed` to always switch at OpenHermes without reserving data.
 
 ### Llamba 3B matrix targets
 
@@ -87,7 +111,7 @@ The [3B teacher](https://huggingface.co/onnx-community/Llama-3.2-3B/blob/main/co
 
 ### Retrieval experiments
 
-`architecture_{0,5,10,20,30,40}.yaml` selects a ranked prefix for Llama or Qwen. The default is 10. To regenerate a ranking, run the ablation on the base teacher and set `PipelineConfig.ranking` to the resulting JSON path. The probe measures exact completion of a numeric value for the same seeded 50-pair dictionaries across all head removals. The original probe samples were unavailable.
+`DistillConfig.heads` selects a ranked prefix for Llama or Qwen. The default is 10. To regenerate a ranking, run the ablation on the base teacher and set `DistillConfig.ranking` to the resulting JSON path. The probe measures exact completion of a numeric value for the same seeded 50-pair dictionaries across all head removals. The original probe samples were unavailable.
 
 ```bash
 python -m evals.retrieval --config configs/Llama/1B/hybrid/pipeline.yaml \
@@ -119,7 +143,7 @@ export MOHAWK_TEST_FSDP=1 OMP_NUM_THREADS=1
 python -m coverage erase
 python -m coverage run -m pytest -q tests
 python -m coverage combine
-python -m coverage report -m --include='distill/pipeline.py,utils/retrieval.py,dataloaders/streaming.py,evals/retrieval.py,run.py'
+python -m coverage report -m --include='distill/*,utils/retrieval.py,dataloaders/*,training_wrapper/*,evals/retrieval.py,run.py'
 python -m coverage report -m --include='components/*'
 ```
 
@@ -177,7 +201,7 @@ python evals/benchmark.py --dir <checkpoint_or_hf_model_dir> --tasks mmlu
 mohawk/
 ├── components/          # Blocks, mixers, LM heads
 ├── configs/             # Train/eval architecture recipes
-├── dataloaders/         # Dataset generators and wrappers
+├── dataloaders/         # Sources, collators, packing, mixing and checkpointing
 ├── distill/             # Run orchestration and objective steps
 ├── evals/               # Evaluation entrypoints and adapters
 ├── external_models/     # External model definitions integrated here

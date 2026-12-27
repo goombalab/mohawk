@@ -1,3 +1,4 @@
+from components.cores.attention import attention_options
 from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
@@ -38,9 +39,9 @@ class Mixer(nn.Module):
         positions = torch.arange(past, past + length, device=hidden_states.device)
         if position_ids is None or past:
             position_ids = positions[None]
-        mask = hidden_states.new_full((length, length + past), -torch.inf).triu(past + 1)
+        options = attention_options(position_ids, hidden_states.dtype, "eager", past=past, causal=True)
         output, weights = self.self_attn(
             hidden_states, position_embeddings=self.rotary(hidden_states, position_ids),
-            attention_mask=mask[None, None], past_key_value=cache, cache_position=positions,
+            past_key_value=cache, cache_position=positions, **options,
         )
         return {"hidden_states": output, "transfer_matrix": weights}

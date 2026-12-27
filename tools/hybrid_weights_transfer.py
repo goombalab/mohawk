@@ -10,7 +10,7 @@ def build_arg_parser():
     )
     parser.add_argument(
         "--config",
-        default="./configs/Qwen2/1.5B/hybrid/architecture_5.yaml",
+        default="./configs/Qwen2/1.5B/hybrid/pipeline.yaml",
         help="Path to the hybrid model config.",
     )
     parser.add_argument(
@@ -26,11 +26,6 @@ def build_arg_parser():
         default=None,
         choices=["cpu", "cuda"],
         help="Device for the smoke/probe forward. Defaults to CUDA when available, otherwise CPU.",
-    )
-    parser.add_argument(
-        "--allow-unexpected-student-load",
-        action="store_true",
-        help="Allow unexpected teacher keys while preloading the student from teacher weights.",
     )
     parser.add_argument("--output", default="runs/transferred")
     return parser
@@ -48,13 +43,16 @@ if str(REPO_ROOT) not in sys.path:
 import torch
 
 from utils.logging import init_logging
-from utils.init_model import eager_init
-from utils.config import load_config, Config
+from utils.init_model import init_student
+from utils.build_model import build_n_load_model
+from utils.utils import set_seed
+from utils.config import load_config, Config, apply_env_overrides
+from utils.distributed import get_device
 
 os.environ["LOGURU_LEVEL"] = "DEBUG"
 
 
-from utils.retrieval import HEAD_RANKINGS, transfer_heads
+from utils.retrieval import HEAD_RANKINGS, resolve_heads, select_heads
 
 
 def parse_args():
@@ -80,9 +78,7 @@ def parse_heads(heads_arg):
 
 def apply_config_env_vars(cfg):
     env_vars = getattr(getattr(cfg, "ManagementConfig", None), "env_vars", {})
-    for key, value in getattr(env_vars, "items", lambda: [])():
-        if value is not None:
-            os.environ[str(key)] = str(value)
+    apply_env_overrides(env_vars)
 
 
 def resolve_device(device_arg):
@@ -93,108 +89,35 @@ def resolve_device(device_arg):
         if device_arg == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("Requested --device cuda, but CUDA is unavailable.")
         return torch.device(device_arg)
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-
-def seed_from_config(cfg):
-    seed = getattr(getattr(cfg, "TrainConfig", None), "seed", None)
-    if seed is None:
-        return
-    torch.manual_seed(int(seed))
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(int(seed))
+    return get_device()
 
 
 def main():
     args = parse_args()
-
-    cfg = load_config(
-        config_path=args.config,
-        CONSTANTS={"slurm_job_id": 0},
-    )
-    if "PipelineConfig" in cfg:
-        from transformers import AutoModelForCausalLM
-        from distill.pipeline import build_student, initialize_from_teacher, save_student
-        from utils.retrieval import select_heads
-
-        if "heads" not in cfg.PipelineConfig:
-            raise ValueError("Expected a retrieval hybrid pipeline")
-        if args.heads:
-            heads = parse_heads(args.heads)
-            cfg.PipelineConfig.heads = len(heads)
-            select_heads(cfg, heads)
-        teacher = AutoModelForCausalLM.from_pretrained(cfg.PipelineConfig.teacher)
-        student = build_student(cfg, teacher)
-        initialize_from_teacher(student, teacher)
-        save_student(student, cfg, Path(args.output), 0, False)
-        return
+    cfg = resolve_heads(load_config(args.config))
     apply_config_env_vars(cfg)
     device = resolve_device(args.device)
-    seed_from_config(cfg)
-
-    cfg.LoadConfig = Config.from_dict({
-        "model": [
-            {
-                "allow_missing_keys": True,
-                "allow_unexpected_keys": args.allow_unexpected_student_load,
-                "path": cfg.TeacherConfig.dir,
-                "rename": {
-                    ".norm.": ".final_layernorm.",
-                    "embed_tokens.": "embedding.",
-                    "model.": "backbone.",
-                    "module.": "",
-                },
-                "black_list": [
-                    "self_attn",
-                    "lm_head",
-                ],
-            }
-        ]
-    })
-
+    set_seed(cfg.TrainConfig.seed)
     heads = parse_heads(args.heads)
-    if heads is None:
-        heads = get_heads_for_teacher(cfg.TeacherConfig.dir)
+    if "heads" in cfg.DistillConfig:
+        if heads is not None:
+            cfg.DistillConfig.heads = len(heads)
+            select_heads(cfg, heads)
+    else:
+        blocks = cfg.ComponentsConfig.MixerModel.Blocks
+        count = sum(b.attn_layer.input.num_attention_heads for b in blocks)
+        ranking = heads or get_heads_for_teacher(cfg.TeacherConfig.dir)[:count]
+        for index, block in enumerate(blocks):
+            block.heads = [h for i, h in ranking if i == index]
 
-    with init_logging(cfg, wandb_id="0"):
-        student_wrapper = eager_init(
-            components_cfg=cfg.ComponentsConfig,
-            details_cfg=cfg.TrainConfig,
-            load_cfg=cfg.LoadConfig,
-            cfg=cfg,
-            mode="inference",
-        )
-        student_wrapper(input_ids=torch.zeros((1, 1), dtype=torch.int64, device=device))
-
-        teacher_wrapper = eager_init(
-            details_cfg=cfg.TeacherConfig,
-            load_cfg=Config.from_dict({"model": [{"path": cfg.TeacherConfig.dir}]}),
-            cfg=cfg,
-            mode="inference",
-        )
-
-    num_heads = sum(
-        layer.mixer2.self_attn.config.num_attention_heads
-        for layer in student_wrapper.model.backbone.layers
-        if hasattr(layer, "mixer2")
-    )
-    heads = heads[:num_heads]
-    print(f"Using config: {args.config}")
-    print(f"Teacher: {cfg.TeacherConfig.dir}")
-    print(f"Transferring {len(heads)} attention heads to student model out of {num_heads} available heads.")
-
-    heads_dict = {
-        layer_idx: [h for l, h in heads if l == layer_idx]
-        for layer_idx in range(cfg.ComponentsConfig.MixerModel.input.n_layer)
-    }
-    heads_dict = {layer_idx: heads for layer_idx, heads in heads_dict.items() if len(heads) > 0}
-
-    for layer_idx, layer in enumerate(student_wrapper.model.backbone.layers):
-        transfer_heads(layer, teacher_wrapper.model.model.layers[layer_idx].self_attn,
-                       heads_dict.get(layer_idx, []))
-
-    student_wrapper.save_weights()
-    print("Done.")
+    cfg.LoadConfig = Config(initialize_from_teacher=True)
+    cfg.ManagementConfig.paths.save_dir = args.output
+    with init_logging(cfg):
+        teacher = build_n_load_model(cfg.TeacherConfig.dir, device="cpu").model
+        student = init_student(cfg, teacher, mode="inference")
+        with torch.no_grad():
+            student(input_ids=torch.zeros((1, 1), dtype=torch.long, device=device))
+        student.save_weights()
 
 
 if __name__ == "__main__":

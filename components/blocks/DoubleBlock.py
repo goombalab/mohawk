@@ -177,6 +177,66 @@ class Normalize(nn.Module):
         out_attn_scaled = out_attn_unit * (std_mamba + self.eps) + mean_mamba  # match mamba's per-token stats
         return out_attn_scaled
 
+class Adapter(nn.Module):
+    def __init__(self, d_model, config, factory_kwargs):
+        super().__init__()
+        self.d_model = d_model
+        self.config = config
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=True)
+        self.out_proj = apply_module_factory_kwargs(self.out_proj, factory_kwargs)
+        self.norm = Normalize(eps=1e-5)
+
+    def forward(self, att_hidden_state, ssm_hidden_state, hidden_states):
+        att_hidden_state = self.norm(att_hidden_state, ssm_hidden_state)
+        att_hidden_state = self.out_proj(att_hidden_state)
+        return att_hidden_state
+    
+class DoubleBlockAdapter(Block):
+    def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
+        super().__init__(d_model, config, factory_kwargs, layer_idx, **kwargs)
+        if hasattr(self, "mixer2"):
+            self.adapter = Adapter(d_model, config, factory_kwargs)
+        
+    def apply_mixers(self, hidden_states, position_ids=None, position_embeddings=None, inference_params=None, **kwargs):
+        hidden_states = self.input_layernorm(hidden_states)
+
+        # Apply Mixer1
+        ssm_outputs = self.mixer1(
+            hidden_states,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+            inference_params=inference_params,
+            **kwargs,
+        )
+        if isinstance(ssm_outputs, Tensor):
+            ssm_outputs = {"hidden_states": ssm_outputs}
+        ssm_hidden_state = ssm_outputs["hidden_states"]
+        
+        # Apply Mixer2 (if present)
+        if hasattr(self, "mixer2"):
+            att_output = self.mixer2(
+                hidden_states,
+                position_ids=position_ids,
+                position_embeddings=position_embeddings,
+                inference_params=inference_params,
+                **kwargs,
+            )
+            assert ssm_outputs["hidden_states"].shape == att_output["hidden_states"].shape
+            att_hidden_state = att_output["hidden_states"]
+            att_hidden_state = self.adapter(att_hidden_state, ssm_hidden_state, hidden_states)
+        else:
+            att_hidden_state = None
+
+
+        # Residual connection
+        if att_hidden_state is not None:
+            return (ssm_hidden_state + att_hidden_state) * 0.5
+        
+        return ssm_hidden_state
+
+############################################################################
+############################################################################
+############################################################################
 class RetrievalHybridBlock(Block):
     """Retained attention slots followed by complementary recurrent slots."""
 

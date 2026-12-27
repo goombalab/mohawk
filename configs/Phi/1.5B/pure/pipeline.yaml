@@ -1,25 +1,37 @@
 LOAD:
+- configs/distillation.yaml
 - configs/Phi/1.5B/base/phi_mamba2.yaml
-PipelineConfig:
+- configs/data/c4_packed.yaml
+TeacherConfig:
+  dir: microsoft/phi-1_5
+DistillConfig:
   name: phi-mamba
-  teacher: microsoft/phi-1_5
-  freeze_mlp: false
-  stages:
-  - type: matrices
+OptimizerConfig:
+  scheduler: {min_lr: 0.0, warmup_start_lr: 0.0}
+Stages:
+- DistillConfig:
+    type: matrices
+    mixer_only: true
+  TeacherConfig: {attn_implementation: eager}
+  TrainConfig:
     n_tokens: 80000000
+    effective_batch_size: 16
+  OptimizerConfig:
     lr: 0.0005
-    effective_batch_size: 16
-    data: c4
-    max_seq_len: 2048
-  - type: hstates
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.D"]}
+- DistillConfig:
+    type: hstates
+    mixer_only: true
+  TrainConfig:
     n_tokens: 160000000
-    lr: 0.002
     effective_batch_size: 16
-    data: c4
-    max_seq_len: 2048
-  - type: supervised
+  OptimizerConfig:
+    lr: 0.002
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.conv1d.", ".mixer.out_proj.", ".mixer.z_bias", ".mixer.D"]}
+- DistillConfig:
+    type: supervised
+  TrainConfig:
     n_tokens: 2760000000
-    lr: 0.0002
     effective_batch_size: 256
-    data: c4
-    max_seq_len: 2048
+  OptimizerConfig:
+    lr: 0.0002

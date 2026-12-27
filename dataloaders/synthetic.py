@@ -1,18 +1,51 @@
-import re
+"""Synthetic sources for evaluation and offline training."""
 import json
+import random
+import re
 import uuid
-import random
+from collections import OrderedDict
+
 import numpy as np
-import wonderwords
-from nltk.tokenize import sent_tokenize
-
-import random
-from utils.logging import logger
-from dataloaders.BaseDataGenerator import BaseDataGenerator 
-from utils.build_model import get_tokenizer
 import torch
+from torch.utils.data import IterableDataset
 
-class NeedleInHaystackDataset(BaseDataGenerator):
+from utils.build_model import get_tokenizer
+
+
+class KVRetrieval(IterableDataset):
+    def __init__(self, num_pairs=20, seed=0, **kwargs):
+        from wonderwords import RandomWord
+
+        self.num_pairs = num_pairs
+        self.seed = seed
+        self.words = RandomWord(rng=random.Random(seed))
+        self.numbers = list(range(100))
+        self.random = random.Random(seed)  # Create an isolated random instance
+
+    def __iter__(self):
+        while True:
+            yield self.generate_example()
+
+    def generate_example(self):
+        # Use the isolated random instance for randomness
+        keys = self.words.random_words(self.num_pairs)
+        values = self.random.sample(self.numbers, self.num_pairs)
+        kv_pairs = OrderedDict(zip(keys, values))
+
+        # Randomly select one key to be the answer
+        selected_key = self.random.choice(keys)
+        answer = kv_pairs[selected_key]
+
+        # Create the example
+        question = (
+            "Memorize the following dictionary:\n" +
+            "\n".join([f"{k}:{v}" for k, v in kv_pairs.items()]) +
+            f"\nThe value of the key '{selected_key}' is {answer}"
+        )
+        return question
+
+
+class NeedleInHaystackDataset(IterableDataset):
     def __init__(
         self,
         tokenizer_name: str,
@@ -30,7 +63,7 @@ class NeedleInHaystackDataset(BaseDataGenerator):
         local_files_only: bool = False,
         **kwargs
     ):
-        super().__init__(**kwargs)
+        super().__init__()
         self.max_seq_len = max_seq_len
         self.tokens_to_generate = tokens_to_generate
         self.tokenizer = get_tokenizer(tokenizer_name, local_files_only=local_files_only)
@@ -62,17 +95,7 @@ class NeedleInHaystackDataset(BaseDataGenerator):
         # Load resources
         self.load_resources()
 
-        # Set incremental values based on haystack type and max sequence length
-        if self.type_haystack == 'essay':
-            self.incremental = 50
-        elif self.type_haystack in ['repeat', 'needle']:
-            self.incremental = 25
-        else:
-            self.incremental = 25
-
-        if self.type_haystack != 'essay' and self.max_seq_len < 4096:
-            self.incremental = 5
-
+        self.incremental = 50 if self.type_haystack == "essay" else (5 if self.max_seq_len < 4096 else 25)
         self.num_haystack = self.incremental
 
     def load_resources(self):
@@ -99,7 +122,8 @@ class NeedleInHaystackDataset(BaseDataGenerator):
         else:
             raise NotImplementedError(f'{self.type_haystack} is not implemented.')
 
-        # Load words
+        import wonderwords
+
         nouns = wonderwords.random_word._get_words_from_text_file("nounlist.txt")
         adjs = wonderwords.random_word._get_words_from_text_file("adjectivelist.txt")
         self.words = [f"{adj}-{noun}" for adj in adjs for noun in nouns]
@@ -131,13 +155,15 @@ class NeedleInHaystackDataset(BaseDataGenerator):
             return self.generate_random_uuid()
         else:
             raise NotImplementedError(f'{type_needle} is not implemented.')
-        
+
 
     def create_context(self, num_haystack, needles):
         if self.type_haystack == 'essay':
             text = " ".join(self.haystack[:num_haystack])
+            from nltk.tokenize import sent_tokenize
+
             document_sents = sent_tokenize(text.strip())
-            random_positions = sorted([int(len(document_sents) * (depth / 100)) 
+            random_positions = sorted([int(len(document_sents) * (depth / 100))
                                        for depth in random.sample(self.DEPTHS, len(needles))])
             insertion_positions = [0] + random_positions + [len(document_sents)]
             document_sents_list = []
@@ -225,12 +251,81 @@ class NeedleInHaystackDataset(BaseDataGenerator):
 
             if num_haystack <= 0:
                 raise Exception("Cannot fit sample within max_seq_len")
-            
+
             if self.remove_newline_tab:
                 input_text = ' '.join(input_text.replace('\n', ' ').replace('\t', ' ').split())
 
             input_ids = self.tokenizer.encode(input_text, return_tensors="pt", add_special_tokens=False).squeeze()
             input_ids = torch.cat([input_ids, torch.tensor([self.pad_token_id] * (self.max_seq_len - input_ids.size(0)))])
             response_ids = self.tokenizer.encode(' '.join(answers), return_tensors="pt", add_special_tokens=False).squeeze()
-            
+
             yield {"input_ids": input_ids, "response_ids": response_ids}
+
+
+class CopyingTaskDataset(IterableDataset):
+    def __init__(
+        self,
+        tokenizer_name: str,
+        max_seq_len: int = 512,
+        local_files_only: bool = False,
+        **kwargs
+    ):
+        super().__init__()
+        self.max_seq_len = max_seq_len
+        self.tokenizer = get_tokenizer(tokenizer_name, local_files_only=local_files_only)
+
+        self.pad_token_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.eos_token_id
+        assert self.pad_token_id is not None, "Either pad_token_id or eos_token_id should be defined"
+
+    @staticmethod
+    def to_string(elements):
+        elements_str = ','.join(map(str, elements))
+        return (
+            f"Instruction: Remember the following numbers.\n"
+            f"Context: {elements_str}\n"
+            f"Response: {elements_str}"
+        )
+
+    def to_tokens(self, elements):
+        return self.tokenizer(self.to_string(elements), return_tensors="pt")["input_ids"].squeeze()
+
+    def pad_tokens(self, tokens):
+        return torch.cat([tokens, torch.tensor([self.pad_token_id] * (self.max_seq_len - tokens.size(0)))])
+
+    def __iter__(self):
+        while True:
+            elements = []
+            while len(self.to_tokens(elements)) < self.max_seq_len:
+                elements.append(random.randint(0, 9))
+            elements.pop()
+
+            yield self.pad_tokens(self.to_tokens(elements))
+
+
+class RandomDataLoader(IterableDataset):
+    def __init__(self, data_cfg, split="train", **kwargs):
+        self.tokenizer = get_tokenizer(
+            data_cfg.tokenizer,
+            local_files_only=data_cfg.get("local_files_only", False),
+        )
+        self.vocab_size = self.tokenizer.vocab_size
+        special_tokens_map = self.tokenizer.special_tokens_map
+        for key, value in special_tokens_map.items():
+            setattr(self, key, self.tokenizer.encode(value)[-1])
+
+        self.max_seq_len = data_cfg.max_seq_len
+        self.n_tokens = data_cfg[split]["n_tokens"]
+        self.num_samples = int(self.n_tokens // self.max_seq_len)
+        self.batch_size = data_cfg[split]["batch_size"]
+
+    def __iter__(self):
+        num_batches = int(self.num_samples // self.batch_size)
+        for _ in range(num_batches):
+            yield {
+                "input_ids": torch.randint(
+                    0, self.vocab_size, (self.batch_size, self.max_seq_len)
+                )
+            }
+
+    def __len__(self):
+        return self.num_samples

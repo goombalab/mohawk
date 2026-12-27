@@ -6,6 +6,7 @@
 
 # Core PyTorch and ML libraries
 torch>=2.1.0
+torchdata>=0.10.0
 transformers>=4.55.0,<4.56
 accelerate>=1.6.0
 safetensors>=0.5.3

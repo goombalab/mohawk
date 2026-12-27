@@ -1,4 +1,0 @@
-LOAD:
-- configs/Llama/1B/hybrid/pipeline.yaml
-PipelineConfig:
-  only: hstates

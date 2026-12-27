@@ -18,7 +18,7 @@ def segsum(x):
     x_segsum = x_segsum.masked_fill(~mask, -torch.inf)
     return x_segsum
 
-def ssd_minimal_discrete(X, A_log, B, C, block_len, initial_states=None):
+def ssd_minimal_discrete(X, A_log, B, C, block_len, initial_states=None, seq_idx=None):
     """
     Arguments:
         X: (batch, length, n_heads, d_head)
@@ -48,11 +48,17 @@ def ssd_minimal_discrete(X, A_log, B, C, block_len, initial_states=None):
 
     # 1. Compute the output for each intra-chunk (diagonal blocks)
     length = torch.exp(segsum(A_log))
+    if seq_idx is not None:
+        ids = rearrange(seq_idx, "b (c l) -> b c l", l=block_len)
+        length = length.masked_fill(ids[:, None, :, :, None] != ids[:, None, :, None, :], 0)
     Y_diag = torch.einsum("bclhn,bcshn,bhcls,bcshp->bclhp", C, B, length, X)
 
     # 2. Compute the state for each intra-chunk
     # (right term of low-rank factorization of off-diagonal blocks; B terms)
     decay_states = torch.exp((A_cumsum[:, :, :, -1:] - A_cumsum))
+    if seq_idx is not None:
+        # Only the final document in a chunk contributes to the outgoing state.
+        decay_states = decay_states.masked_fill(ids[:, None] != ids[:, None, :, -1:], 0)
     states = torch.einsum("bclhn,bhcl,bclhp->bchpn", B, decay_states, X)
 
     # 3. Compute the inter-chunk SSM recurrence; produces correct SSM states at chunk boundaries
@@ -65,12 +71,17 @@ def ssd_minimal_discrete(X, A_log, B, C, block_len, initial_states=None):
 
     states = torch.cat([initial_states, states], dim=1)
     decay_chunk = torch.exp(segsum(F.pad(A_cumsum[:, :, :, -1], (1, 0))))
+    if seq_idx is not None:
+        boundaries = torch.cat((ids[:, :1, 0], ids[:, :, -1]), dim=1)
+        decay_chunk = decay_chunk.masked_fill(boundaries[:, None, :, None] != boundaries[:, None, None, :], 0)
     new_states = torch.einsum("bhzc,bchpn->bzhpn", decay_chunk, states)
     states, final_state = new_states[:, :-1], new_states[:, -1]
 
     # 4. Compute state -> output conversion per chunk
     # (left term of low-rank factorization of off-diagonal blocks; C terms)
     state_decay_out = torch.exp(A_cumsum)
+    if seq_idx is not None:
+        state_decay_out = state_decay_out.masked_fill(ids[:, None] != boundaries[:, None, :-1, None], 0)
     Y_off = torch.einsum("bclhn,bchpn,bhcl->bclhp", C, states, state_decay_out)
 
     # Add output of intra-chunk and inter-chunk terms (diagonal and off-diagonal blocks)

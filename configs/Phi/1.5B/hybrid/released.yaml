@@ -1,0 +1,6 @@
+# GoombaLab Hybrid-Phi-Mamba checkpoint layers 5, 11, 17, 23 (one-based).
+LOAD:
+- configs/Phi/1.5B/hybrid/pipeline.yaml
+PhiLayout: {after_first: 5, after_second: 5}
+DistillConfig:
+  name: hybrid-phi-mamba-released

@@ -6,7 +6,6 @@ from utils.config import Config
 from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 from utils.utils import is_valid_hf_model_name
 from utils.logging import logger
-from utils.distributed import local_rank, world_size
 import external_models
 
 
@@ -109,7 +108,7 @@ def load_hf_model(
         pretrained_model_name_or_path=model_id,
         token=access_token,
         device_map=device,
-        cache_dir=os.environ["HF_HUB_CACHE"],
+        cache_dir=os.environ.get("HF_HUB_CACHE"),
         **kwargs
     )
 
@@ -175,11 +174,13 @@ def build_n_load_model(
     Returns a small object with a ``.model`` attribute for backwards
     compatibility with generation/generate.py.
     """
-    if os.path.isdir(model_id):
+    local = os.path.isdir(model_id)
+    if local:
         config_path = os.path.join(model_id, "config.json")
         if not os.path.exists(config_path):
             raise ValueError(f"Local model directory is missing config.json: {model_id}")
         loaded_cfg = Config.from_json(config_path)
+    if local and "model_type" not in loaded_cfg:
         if model_dtype in {None, "auto"}:
             model_dtype = _get_nested_value(loaded_cfg, "TrainConfig", "model_dtype")
         model_dtype = _resolve_model_dtype(model_dtype)
@@ -191,7 +192,7 @@ def build_n_load_model(
         model = build_local_model(
             builder_cfg=components_cfg,
             dtype=model_dtype,
-            device=device,
+            device="cpu",  # load_weights materializes checkpoints on CPU.
             attn_implementation=attn_implementation,
             **kwargs,
         )
@@ -202,22 +203,24 @@ def build_n_load_model(
             load_cfgs=[Config.from_dict({"path": model_id})],
             model_dtype=model_dtype,
         )
+        if device is not None:
+            model.to(device=device)
         return SimpleNamespace(model=model)
 
     model_dtype = torch.float32 if model_dtype in {None, "auto"} else _resolve_model_dtype(model_dtype)
-    if is_valid_hf_model_name(model_id):
+    if local or is_valid_hf_model_name(model_id):
         model_source = resolve_hf_model_source(
             model_id,
             local_files_only=kwargs.get("local_files_only", False),
         )
-        model = AutoModelForCausalLM.from_pretrained(
-            pretrained_model_name_or_path=model_source,
-            token=access_token or os.environ.get("HF_TOKEN") or None,
-            cache_dir=os.environ.get("HF_HUB_CACHE", None),
+        model = load_hf_model(
+            AutoModelForCausalLM, model_source, access_token=access_token or os.environ.get("HF_TOKEN") or None,
             torch_dtype=model_dtype,
             attn_implementation=attn_implementation,
             **kwargs,
         )
+        if device is not None:
+            model.to(device)
         return SimpleNamespace(model=model)
 
     raise ValueError(

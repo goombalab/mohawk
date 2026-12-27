@@ -36,6 +36,7 @@ def build_arg_parser():
         metavar="MODULE",
         help="Import MODULE before model loading so it can register a custom Transformers model type. Repeat as needed.",
     )
+    parser.add_argument("--scores", type=Path, help="Save task scores as JSON")
     return parser
 
 
@@ -57,8 +58,7 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 # distributed
 import torch.distributed as torch_dist
 import utils.distributed as distributed_utils
-from utils.distributed import local_rank, global_rank, world_size
-from utils.distributed import use_distributed
+from utils.distributed import global_rank, world_size
 
 
 # Hugging Face
@@ -71,7 +71,7 @@ from lm_eval import simple_evaluate
 from utils.logging import init_logging, logger, wandb
 from utils.config import Config
 from utils.build_model import get_tokenizer, import_model_registration_modules
-from utils.init_model import lazy_init, eager_init
+from utils.init_model import lazy_init
 from utils.utils import catch_huggingface_http_errors
 
 
@@ -338,6 +338,8 @@ def run_hf_benchmark(args):
             delete_requests_cache=False,
         )
     results = aggregate_results(evaluation, tasks)
+    if getattr(args, 'scores', None):
+        results['Result'].to_json(args.scores)
     print(results)
     return results
 
@@ -530,7 +532,10 @@ def _run_mohawk_benchmark(args):
         device=device,
         local_files_only=local_files_only,
         )
-    logger.info(evaluator_obj(wrapper_model=wrapper))
+    results = evaluator_obj(wrapper_model=wrapper)
+    if global_rank == 0 and getattr(args, 'scores', None):
+        results['task_results']['Result'].to_json(args.scores)
+    logger.info(results)
 
 
 def main(args):

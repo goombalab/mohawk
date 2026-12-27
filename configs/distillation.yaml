@@ -1,0 +1,25 @@
+LOAD:
+- configs/management.yaml
+- configs/Llama/1B/bases/optimizer.yaml
+- configs/Llama/1B/bases/train.yaml
+TrainConfig:
+  sharding_strategy: FULL_SHARD
+  attn_implementation: eager
+  init_fn: lazy
+TeacherConfig:
+  pretrained: true
+  model_dtype: bfloat16
+  attn_implementation: sdpa
+  mixed_precision: false
+  activation_checkpointing: false
+  sharding_strategy: FULL_SHARD
+OptimizerConfig:
+  max_grad_norm: 1.0
+  scheduler: {warmup_start_lr: 1.0e-8}
+LoadConfig:
+  initialize_from_teacher: true
+EvalConfig: []
+ManagementConfig:
+  paths:
+    save_dir: runs
+    tmp_dir: ${ManagementConfig.paths.base_dir}/tmp/${DistillConfig.name}/${slurm_job_id}

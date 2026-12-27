@@ -1,3 +1,4 @@
+from components.cores.attention import teacher_options
 from typing import Dict, List
 
 import torch
@@ -5,6 +6,12 @@ import torch
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
+
+
+def distance(student, teacher):
+    if student.shape != teacher.shape:
+        raise ValueError(f"{student.shape} != {teacher.shape}")
+    return torch.linalg.vector_norm(student.float() - teacher.float(), dim=-1).mean()
 
 
 def _get_hidden_states(outputs):
@@ -24,11 +31,11 @@ def distill_step(
 ) -> List[float]:
     device = get_device()
     input_ids = batch["input_ids"].to(device)
-    if "position_ids" in batch:
-        position_ids = batch["position_ids"].to(device)
-    else:
-        position_ids = None
-    
+    position_ids = batch["position_ids"].to(device) if "position_ids" in batch else None
+    if kwargs.get("mixer_only"):
+        from .alignment import alignment_backward
+        return alignment_backward(student_wrapper, teacher_wrapper, input_ids, cfg, position_ids)
+
     num_layers = len(student_wrapper.module.backbone.layers)
     assert num_layers % hstates_gap == 0
 
@@ -38,7 +45,7 @@ def distill_step(
         teacher_outputs = teacher_wrapper(
             input_ids=input_ids,
             output_hidden_states=True,
-            position_ids=position_ids,
+            **teacher_options(teacher_wrapper, position_ids),
             output_attentions=False,
             use_cache=False,
         )
@@ -78,13 +85,13 @@ def distill_step(
         assert hidden_states.size() == output.size()
 
         # Calculate hstates distance:
-        hstates_distance = torch.norm(hidden_states - output, p=2, dim=(-1,), dtype=torch.float32).mean()
+        hstates_distance = distance(hidden_states, output)
         scores.append(hstates_distance.item())
 
 
         total_loss = hstates_distance if total_loss is None else total_loss + hstates_distance
 
     if total_loss is not None:
-        student_wrapper.backward(total_loss)
+        student_wrapper.backward(total_loss / cfg.TrainConfig.get("accumulation_steps", 1))
 
     return scores

@@ -422,13 +422,18 @@ def test_plateau_and_checkpoint_resume(tmp_path, monkeypatch, offline):
 
 
 @pytest.mark.parametrize("recipe,heads", [("Llama/1B", 20), ("Qwen2/1.5B", 40)])
-def test_original_adapter_layout(recipe, heads):
-    cfg = load_config(f"configs/{recipe}/hybrid/adapter.yaml")
+def test_retrieval_head_layout(recipe, heads):
+    cfg = load_config(f"configs/{recipe}/hybrid/pipeline.yaml")
+    cfg.DistillConfig.heads = heads
+    resolve_heads(cfg)
     with torch.device("meta"):
         model = build_local_model(cfg.ComponentsConfig, device="meta", dtype=torch.float32,
                                   attn_implementation="eager")
     assert sum(b.att_heads for b in model.backbone.layers) == heads
-    assert all(not b.split_heads for b in model.backbone.layers)
+    slots = cfg.ComponentsConfig.MixerModel.input.num_attention_heads
+    for block in model.backbone.layers:
+        assert isinstance(block, Registry("DoubleMixerBlock"))
+        assert block.att_heads + block.ssm_heads == slots
 
 
 def test_hermes_epoch_budget():

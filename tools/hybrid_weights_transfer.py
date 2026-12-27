@@ -52,18 +52,11 @@ from utils.distributed import get_device
 os.environ["LOGURU_LEVEL"] = "DEBUG"
 
 
-from utils.retrieval import HEAD_RANKINGS, resolve_heads, select_heads
+from utils.retrieval import resolve_heads, select_heads
 
 
 def parse_args():
     return build_arg_parser().parse_args()
-
-
-def get_heads_for_teacher(teacher_dir):
-    if teacher_dir not in HEAD_RANKINGS:
-        supported = ", ".join(HEAD_RANKINGS.keys())
-        raise ValueError(f"Teacher model {teacher_dir} not supported. Supported models: {supported}")
-    return HEAD_RANKINGS[teacher_dir]
 
 
 def parse_heads(heads_arg):
@@ -99,16 +92,9 @@ def main():
     device = resolve_device(args.device)
     set_seed(cfg.TrainConfig.seed)
     heads = parse_heads(args.heads)
-    if "heads" in cfg.DistillConfig:
-        if heads is not None:
-            cfg.DistillConfig.heads = len(heads)
-            select_heads(cfg, heads)
-    else:
-        blocks = cfg.ComponentsConfig.MixerModel.Blocks
-        count = sum(b.attn_layer.input.num_attention_heads for b in blocks)
-        ranking = heads or get_heads_for_teacher(cfg.TeacherConfig.dir)[:count]
-        for index, block in enumerate(blocks):
-            block.heads = [h for i, h in ranking if i == index]
+    if heads is not None:
+        cfg.DistillConfig.heads = len(heads)
+        select_heads(cfg, heads)
 
     cfg.LoadConfig = Config(initialize_from_teacher=True)
     cfg.ManagementConfig.paths.save_dir = args.output

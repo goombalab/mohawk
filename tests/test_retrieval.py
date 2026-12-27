@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from transformers import AutoModelForCausalLM, LlamaConfig, Qwen2Config
 
-from components.blocks.DoubleBlock import RetrievalHybridBlock
+from components.blocks.DoubleMixerBlock import DoubleMixerBlock
 from evals.retrieval import GROUPS, benchmark_coverage, cache_bytes, rank_heads
 from utils.config import load_config
 from utils.retrieval import HEAD_RANKINGS, resolve_heads, select_heads, transfer_heads
@@ -47,7 +47,7 @@ def test_gqa_transfer_and_single_shared_projection(family, config_cls):
     attention = block.attn_layer.input
     attention.num_attention_heads = attention.num_key_value_heads = 2
     attention.head_dim = 8
-    model = RetrievalHybridBlock(32, block, {"device": "cpu", "dtype": torch.float32}, 0,
+    model = DoubleMixerBlock(32, block, {"device": "cpu", "dtype": torch.float32}, 0,
                                attn_implementation="eager")
     config = config_cls(hidden_size=32, head_dim=8, num_attention_heads=4, num_key_value_heads=2,
                         intermediate_size=64, num_hidden_layers=1, vocab_size=32)

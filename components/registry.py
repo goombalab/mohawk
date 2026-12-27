@@ -26,11 +26,7 @@ REGISTRY = {
     "LlamaBlock": "components.blocks.LlamaBlock.Block",
     "Qwen2Block": "components.blocks.Qwen2Block.Block",
     "FalconBlock": "components.blocks.FalconBlock.Block",
-    "DoubleBlockMerger": "components.blocks.DoubleBlock.DoubleBlockMerger",
-    "DoubleBlockAdapter": "components.blocks.DoubleBlock.DoubleBlockAdapter",
-    "RetrievalHybridBlock": "components.blocks.DoubleBlock.RetrievalHybridBlock",
-    "DoubleBlockHymba": "components.blocks.DoubleBlock.DoubleBlockHymba",
-    "DoubleBlockVanilla": "components.blocks.DoubleBlock.DoubleBlockVanilla",
+    "DoubleMixerBlock": "components.blocks.DoubleMixerBlock.DoubleMixerBlock",
 
 
     # Cores

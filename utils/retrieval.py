@@ -36,10 +36,7 @@ def transfer_heads(block, source, heads):
         raise ValueError("Incompatible teacher attention geometry")
     order = heads + [h for h in range(total) if h not in heads]
     projection = source.o_proj.weight.unflatten(1, (total, width))
-    if block.split_heads:
-        block.out_proj.weight.copy_(projection[:, order].flatten(1))
-    elif heads:
-        block.mixer2.self_attn.o_proj.weight.copy_(projection[:, heads].flatten(1))
+    block.out_proj.weight.copy_(projection[:, order].flatten(1))
     if not heads:
         return
     group = total // source.config.num_key_value_heads

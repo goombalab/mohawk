@@ -66,7 +66,7 @@ torchrun --standalone --nproc-per-node=8 run.py \
 
 Use a Slurm allocation sized for the student, teacher, data and checkpoints. Multi-process runs default to FSDP. Set `wrapper_type: ddp` in `TrainConfig` or `TeacherConfig` for replication. CUDA enables BF16 autocast. Set `MOHAWK_ALLOW_CPU_TRAINING=1` for small CPU runs. The default microbatch is one sequence per rank. The global batch must be divisible by the microbatch times the number of ranks. Training rounds each budget down to whole optimizer steps. For an offline token stream, pass `--tokens /path/to/tokens.pt` with a contiguous int64 token tensor saved by PyTorch. The tensor is cycled and shared across stages in this mode. Teachers must be available locally or through Hugging Face, including access to the 70B teacher for Llamba.
 
-All recipes use the same trainer. Each entry under `Stages` overrides the shared config sections for one phase. Use `--stage matrices`, `--stage hstates` or `--stage supervised` with the same recipe and output root to run one objective. A later objective requires the preceding checkpoint. Comma-separated configs run in order. The original `adapter.yaml` recipes retain 20 Llama and 40 Qwen attention heads.
+All recipes use the same trainer. Each entry under `Stages` overrides the shared config sections for one phase. Use `--stage matrices`, `--stage hstates` or `--stage supervised` with the same recipe and output root to run one objective. A later objective requires the preceding checkpoint. Comma-separated configs run in order.
 
 ### Data loading
 

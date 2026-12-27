@@ -1,0 +1,7 @@
+LOAD: [configs/data/finemath.yaml]
+TrainDataConfig:
+  loaders: [CycleDataLoader, PackingDataLoader]
+  HFDataset: {streaming: true, checkpointable: true}
+  Tokenize: {continuous: true}
+  CycleDataLoader: {}
+  PackingDataLoader: {continuous: true, max_seq_len: 2048}

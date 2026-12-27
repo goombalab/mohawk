@@ -6,6 +6,32 @@ from training_wrapper import CentralizedTrainingWrapper
 from utils.config import Config, load_config
 
 
+def test_rng_and_amp_checkpoint_reproduces_next_draws(tmp_path, offline):
+    import random
+    import numpy as np
+    from dataloaders.checkpointing import Batches
+    from utils.weights_utils import save_training_state, restore_training_state
+
+    wrapper = Config(scaler=torch.amp.GradScaler("cpu", init_scale=128))
+    loader = Batches([torch.arange(3)])
+    save_training_state(tmp_path, wrapper)
+
+    def draw():
+        return (random.random(), np.random.rand(), torch.nn.functional.dropout(torch.ones(128)))
+
+    expected = draw()
+    wrapper.scaler = torch.amp.GradScaler("cpu", init_scale=2)
+    from evals.evaluator import Evaluator
+
+    cfg = Config(LoadConfig=Config(scheduler=Config(path=str(tmp_path))), EvalConfig=[])
+    Evaluator(cfg, loader, wrapper, None)
+    assert wrapper.scaler.get_scale() == 2
+    restore_training_state(tmp_path, wrapper)
+    next(iter(loader))
+    assert wrapper.scaler.get_scale() == 128
+    torch.testing.assert_close(draw(), expected, rtol=0, atol=0)
+
+
 def test_shared_optimizer_step_skips_overflow_and_restores_schedule(tmp_path):
     from training_wrapper import DDPTrainingWrapper, FSDPTrainingWrapper
     from training_wrapper.BaseTrainingWrapper import BaseTrainingWrapper

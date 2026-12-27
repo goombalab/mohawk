@@ -1,6 +1,7 @@
 """YAML data sources, validation splits and token budgets."""
 from itertools import islice
 import sys
+import run
 from importlib import import_module
 from transformers import AutoTokenizer
 
@@ -57,6 +58,29 @@ def test_bad_local_token_tensor(tmp_path, tokens, monkeypatch):
     torch.save(tokens, path)
     with pytest.raises(ValueError, match="int64"):
         next(local_batches(path, 0, monkeypatch))
+
+
+@pytest.mark.parametrize("local", [False, True])
+def test_validation_prefix_uses_one_loader_contract(tmp_path, streams, local):
+    from distill.distill import prepare_stages
+
+    path = "configs/Llama/1B/pure/pipeline.yaml"
+    cfg = load_config(path)
+    cfg.TrainDataConfig.PackingDataLoader.max_seq_len = 2
+    cfg.TrainDataConfig.HFDataset.shuffle_buffer_size = 0
+    cfg.Stages[-2].TrainConfig.teacher_switch.validation_sequences = 1
+    args = run._help_parser().parse_args(["--config", path])
+    if local:
+        torch.save(torch.arange(16384), tmp_path / "ids.pt")
+        args.tokens = str(tmp_path / "ids.pt")
+    stages = prepare_stages(cfg, args)
+    validation = stages[-2].EvalConfig[-1].DataConfig
+    first = next(iter(setup_dataloader(validation)))["input_ids"]
+    assert first.tolist() == ([[0, 1]] if local else [[2, 0]])
+    for stage in stages[:-1]:
+        train = next(iter(setup_dataloader(stage.TrainDataConfig)))["input_ids"]
+        assert train.tolist() == ([[2, 3]] if local else [[3, 0]])
+    assert ("reserved_tokens" in stages[-1].TrainDataConfig.get("TokenFile", {})) == local
 
 
 def test_validation_prefix_stays_out_of_later_epochs(streams):

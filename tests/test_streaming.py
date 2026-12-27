@@ -320,6 +320,24 @@ def test_ppl_uses_shared_checkpoint_tokenizer(tmp_path, monkeypatch):
     assert seen == [str(tmp_path), "test-source"]
 
 
+def test_mixture_budgets_and_validation_cover_every_branch():
+    from dataloaders import configure_epochs, reserve_validation, sequence_length
+
+    data = load_config("configs/Llama/1B/hybrid/pipeline.yaml").TrainDataConfig
+    data.RoundRobinLoader.ratio = [1, 3]
+    packs = [child.TrainDataConfig.PackingDataLoader for child in data.RoundRobinLoader.train_data_configs]
+    train = Config(n_tokens=7_000_000_000, epochs=4, steps=1000, accumulation_steps=4)
+    configure_epochs(data, train, 1)
+    assert [p.epoch_tokens for p in packs] == [437_500_000, 1_312_500_000]
+    valid = reserve_validation(data, [Config(TrainDataConfig=data)], 6)
+    assert [p.reserved_tokens for p in packs] == [2 * sequence_length(data), 4 * sequence_length(data)]
+    assert all("reserved_tokens" not in child.TrainDataConfig.PackingDataLoader
+               for child in valid.RoundRobinLoader.train_data_configs)
+    packs[1].max_seq_len += 1
+    with pytest.raises(ValueError, match="equal sequence lengths"):
+        sequence_length(data)
+
+
 def test_mixture_schedule_matches_iteration_for_partial_rotations():
     from dataloaders.mixing import Rotation
 

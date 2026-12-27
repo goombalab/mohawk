@@ -97,6 +97,17 @@ def test_token_shared_by_user_and_reply_is_excluded(chat_tokenizer):
     assert batch["assistant_masks"].tolist() == [[False, False, True]]
 
 
+def test_token_override_rejects_nested_chat_mask():
+    from dataloaders import token_file_config
+
+    cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False).TrainDataConfig
+    for child in cfg.RoundRobinLoader.train_data_configs:
+        child.TrainDataConfig.Tokenize.collate_type = "conversation"
+        child.TrainDataConfig.Tokenize.assistant_only_loss = True
+    with pytest.raises(ValueError, match="assistant_only_loss"):
+        token_file_config(cfg, "tokens.pt")
+
+
 def test_unpacked_chat_collation_and_masked_perplexity(chat_tokenizer, monkeypatch):
     from types import SimpleNamespace
     from evals import eval_ppl

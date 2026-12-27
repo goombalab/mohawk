@@ -2,6 +2,7 @@ import os
 import torch
 import pandas
 import numbers
+from utils.weights_utils import DATALOADER_STATE, save_training_state
 from utils.logging import logger
 from utils.distributed import barrier, is_master
 from importlib import import_module
@@ -14,7 +15,7 @@ class Evaluator:
             cfg,
             dataloader, 
             student_wrapper, 
-            teacher_wrapper
+            teacher_wrapper,
             ):
 
         self.cfg = cfg
@@ -34,6 +35,15 @@ class Evaluator:
 
         # Initialize bests
         self.bests = [None] * len(self.eval_objects)
+        resume = cfg.get("LoadConfig", {}).get("scheduler")
+        if resume:
+            path = os.path.join(resume.path, "evaluation.pth")
+            if os.path.isfile(path):
+                scores = torch.load(path, map_location="cpu", weights_only=True)
+                for i, obj in enumerate(self.eval_objects):
+                    key = (i, obj.name)
+                    if key in scores:
+                        self.bests[i] = {"eval_score": scores[key]}
 
         # Initialize variables
         self.step = 0
@@ -44,7 +54,7 @@ class Evaluator:
     def set_step(self, step):
         self.step = step
 
-    def is_my_turn(self, eval_obj, last=False, **kwargs):
+    def is_my_turn(self, eval_obj, last=False, end_only=False, **kwargs):
         """
         Check if it is time to evaluate
         Args:
@@ -61,6 +71,8 @@ class Evaluator:
             and (eval_obj.frequency != torch.inf)
             and (self.step > 0)
         )
+        if end_only:
+            return eval_at_end and not (my_turn or eval_at_start)
         return my_turn or eval_at_start or eval_at_end
 
     def write_metrics(self, results):
@@ -177,7 +189,7 @@ class Evaluator:
         original_save_dir = self.student_wrapper.config.ManagementConfig.paths.save_dir
         try:
             self.student_wrapper.config.ManagementConfig.paths.save_dir = save_dir
-            saved_dir = self.student_wrapper.save_weights()
+            saved_dir = self.save()
         finally:
             self.student_wrapper.config.ManagementConfig.paths.save_dir = original_save_dir
 
@@ -185,24 +197,35 @@ class Evaluator:
             return None
         if saved_dir is None:
             saved_dir = save_dir
+
+        # Save txt with results
+        txt_path = f"{saved_dir}/{checkpoint_type}_{eval_obj.name}.txt"
+        with open(txt_path, "w") as f:
+            f.write(str(results))
         
+        return saved_dir
+
+    def save(self):
+        self.student_wrapper.save_weights()
+        saved_dir = self.student_wrapper.config.ManagementConfig.paths.save_dir
+        barrier()
+        if is_master:
+            scores = {(i, obj.name): float(self.bests[i]["eval_score"])
+                      for i, obj in enumerate(self.eval_objects) if self.bests[i] is not None}
+            torch.save(scores, os.path.join(saved_dir, "evaluation.pth"))
+        save_training_state(saved_dir, self.student_wrapper)
         # Save dataloader state
         try:
             dataloader_state = self.dataloader.state_dict()
         except NotImplementedError:
             logger.warning(
                 "[SAVE] Dataloader state is not implemented for this loader; "
-                f"skipping dataloader_state_dict.pth for {checkpoint_type}_{eval_obj.name}."
+                f"skipping dataloader_state_dict.pth for {saved_dir}."
             )
         else:
             torch.save(
                 dataloader_state,
-                f"{saved_dir}/dataloader_state_dict.pth"
+                os.path.join(saved_dir, DATALOADER_STATE)
             )
-        
-        # Save txt with results
-        txt_path = f"{saved_dir}/{checkpoint_type}_{eval_obj.name}.txt"
-        with open(txt_path, "w") as f:
-            f.write(str(results))
         
         return saved_dir

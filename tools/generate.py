@@ -104,7 +104,7 @@ def main():
     torch.manual_seed(args.seed)
     import_model_registration_modules(args.model_registration_module)
 
-    
+
     # Load model
     model = build_n_load_model(
         args.model,
@@ -120,14 +120,7 @@ def main():
     print(f"Number of parameters: {sum(p.numel() for p in model.parameters())}")
     print(f"Model dtype: {next(model.parameters()).dtype}")
 
-    allowed_models = ["mamba", "31559"]
-    unallowed_models = ["falcon"]
-    has_attention_mixer = any(hasattr(module, "mixer2") for module in model.modules())
-    optimizable = (
-        any(model_name in args.model for model_name in allowed_models)
-        and not any(model_name in args.model for model_name in unallowed_models)
-        and not has_attention_mixer
-    )
+    from components.generation import supports_cuda_graphs
 
     # Tokenize prompt
     if args.prompt is None:
@@ -153,17 +146,17 @@ def main():
         # HF GenerationMixin
         do_sample=True,
         pad_token_id=tokenizer.eos_token_id,
+        eos_token_id=tokenizer.eos_token_id,
         use_cache=True,
         attention_mask=attn_mask,
         )
-    
-    if optimizable and device == "cuda":
+
+    if device == "cuda" and supports_cuda_graphs(model):
         generate_fn = partial(
             generate_fn,
             # Mamba GenerationMixin
             cg=True,
             enable_timing=False,
-            eos_token_id=tokenizer.eos_token_id,
             )
 
     # Generation example
@@ -176,7 +169,7 @@ def main():
         print(
             "Generated text:\n",
             tokenizer.batch_decode(
-                sequences=out.sequences.tolist(), 
+                sequences=out.sequences.tolist(),
                 skip_special_tokens=True
             )[0],
         )

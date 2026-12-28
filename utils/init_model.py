@@ -1,16 +1,16 @@
 import torch
-import sys
 from pathlib import Path
-from contextlib import contextmanager
+from accelerate import init_empty_weights
 
+from components.cores.attention import ROPE_FIELDS
 from utils.logging import logger
-from utils.build_model import build_model, load_hf_model
+from utils.build_model import build_model, load_hf_model, load_checkpoint_config
 from utils.retrieval import transfer_heads
-from transformers import AutoModelForCausalLM, AutoConfig
+from transformers import AutoModelForCausalLM, AutoConfig, PreTrainedModel
 from utils.weights_utils import load_weights
 from utils.distributed import is_master, barrier, world_size
 from training_wrapper import CentralizedTrainingWrapper, FSDPTrainingWrapper, DDPTrainingWrapper
-from utils.config import Config
+from utils.config import Config, checkpoint_dir
 
 
 def move_meta_to_cpu(model: torch.nn.Module):
@@ -28,42 +28,6 @@ def move_meta_to_cpu(model: torch.nn.Module):
             if buffer.is_meta:
                 setattr(module, name, torch.empty_like(buffer, device="cpu"))
 
-
-@contextmanager
-def parameter_device(device: torch.device):
-    """
-    A context manager to globally override torch.nn.Parameter to ensure
-    all parameter initializations (even from direct imports) respect the device.
-    
-    Args:
-        device (torch.device): The target device for parameter initialization.
-    """
-    # Save the original Parameter class
-    original_parameter = torch.nn.parameter.Parameter
-
-    # Create a new class that overrides Parameter behavior
-    class DeviceParameter(original_parameter):
-        def __new__(cls, data, requires_grad=True):
-            data = data.to(device)
-            return super().__new__(cls, data, requires_grad=requires_grad)
-
-    try:
-        # Replace the Parameter in the torch.nn.parameter module
-        torch.nn.parameter.Parameter = DeviceParameter
-        # Also patch it in sys.modules to handle all imports
-        modules_snapshot = list(sys.modules.items())  # Take a snapshot of sys.modules
-        for module_name, module in modules_snapshot:
-            if hasattr(module, "Parameter") and module.Parameter is original_parameter:
-                setattr(module, "Parameter", DeviceParameter)
-
-        yield
-    finally:
-        # Restore the original Parameter in all locations
-        torch.nn.parameter.Parameter = original_parameter
-        modules_snapshot = list(sys.modules.items())  # Snapshot again for cleanup
-        for module_name, module in modules_snapshot:
-            if hasattr(module, "Parameter") and module.Parameter is DeviceParameter:
-                setattr(module, "Parameter", original_parameter)
 
 def get_init_fn(init_fn):
     if init_fn == "lazy":
@@ -149,10 +113,11 @@ def inherit_rope(model, source):
     """Use the initial teacher's rotary settings, including on standalone attention paths."""
     targets = [model.input]
     for block in model.Blocks:
-        layer = block.get("attn_layer") or block.get("Layer")
-        if layer and layer.name in ("LlamaAttention", "Qwen2Attention", "PhiAttention"):
-            targets.append(layer.input)
-    for key in ("rope_theta", "rope_scaling", "max_position_embeddings", "partial_rotary_factor"):
+        for field in ("Layer", "attn_layer", "ssm_layer"):
+            layer = block.get(field)
+            if layer and layer.name in ("LlamaAttention", "Qwen2Attention", "PhiAttention", "DiscreteMamba2Rotary"):
+                targets.append(layer.input)
+    for key in ROPE_FIELDS:
         if key in source:
             for target in targets:
                 target[key] = source[key]
@@ -173,7 +138,7 @@ def init_student(cfg, teacher=None, mode="train"):
             inherit_teacher_config(components, teacher)
         else:
             path = Path(cfg.LoadConfig.model[0].path)
-            saved = Config.from_json(path / "config.json").ComponentsConfig
+            saved = load_checkpoint_config(path).ComponentsConfig
             inherit_rope(components.MixerModel, saved.MixerModel.input)
             components.input.tie_embeddings = saved.input.tie_embeddings
             if saved != components:
@@ -187,6 +152,7 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
     """Materialize checkpoint weights once, before the wrapper distributes them."""
     dtype = getattr(torch, details_cfg.model_dtype)
     if details_cfg.get("pretrained"):
+        checkpoint_dir(details_cfg.dir)
         options = dict(attn_implementation=details_cfg.attn_implementation, torch_dtype=dtype)
         if is_master:
             model = load_hf_model(AutoModelForCausalLM, details_cfg.dir, **options)
@@ -200,8 +166,12 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
             model = build_model(components_cfg=components_cfg, **details_cfg)
             initialize_from_teacher(model, teacher, load_cfg.get("teacher"))
         else:
-            with parameter_device(torch.device("meta")):
+            with init_empty_weights(include_buffers=False):
                 model = build_model(components_cfg=components_cfg, **details_cfg)
+            # Accelerate replaces parameters on registration, including aliases.
+            # Reapply the HF model's own tying policy before allocating storage.
+            if isinstance(model, PreTrainedModel):
+                model.tie_weights()
             if is_master:
                 move_meta_to_cpu(model)
                 model, _, missing = load_weights(model, load_cfgs=load_cfg.model, model_dtype=dtype)
@@ -218,4 +188,25 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
         move_meta_to_cpu(model)
     wrapper = wrapper_cls(model=model, config=cfg, mode=mode, weights_from_rank0=world_size > 1, **details_cfg)
     barrier()
+    return wrapper
+
+
+def load_inference_wrapper(directory, device):
+    """Restore a native checkpoint with the same lazy loading as training."""
+    cfg = load_checkpoint_config(directory)
+    train = cfg.get("TrainConfig", {})
+    details = Config(
+        model_dtype=train.get("model_dtype", "float32"),
+        mixed_precision=train.get("mixed_precision", False),
+        attn_implementation=train.get("attn_implementation", "eager"),
+        wrapper_type=train.get("wrapper_type", "fsdp"),
+        sharding_strategy=train.get("sharding_strategy", "FULL_SHARD"),
+        activation_checkpointing=False, compile_model=False,
+    )
+    weights = Config(path=str(directory), allow_missing_keys=False, allow_unexpected_keys=False)
+    wrapper = lazy_init(cfg=cfg, details_cfg=details, components_cfg=cfg.get("ComponentsConfig", cfg),
+                        load_cfg=Config(model=[weights]), mode="inference")
+    if world_size == 1:
+        wrapper.model.to(device)
+        wrapper.device = torch.device(device)
     return wrapper

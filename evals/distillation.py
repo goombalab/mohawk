@@ -24,21 +24,16 @@ class evaluator(EvalAPI):
     def is_better(self, current_best, new):
         return new["eval_score"] < current_best["eval_score"]
 
-    @torch.no_grad()
-    def __call__(self, student, wrapper_teacher, step):
-        student.model.eval()
-        try:
-            loss = logit_loss(self.batch, student, wrapper_teacher, self.cfg)
-            if "assistant_masks" in self.batch:
-                weights = assistant_loss_weights([self.batch])
-                if weights is None:
-                    raise ValueError("Validation batch has no assistant targets")
-                loss = loss * weights[0]
-            if dist.is_initialized():
-                dist.all_reduce(loss)
-                loss /= dist.get_world_size()
-        finally:
-            student.model.train()
+    def _evaluate(self, student, wrapper_teacher, step):
+        loss = logit_loss(self.batch, student, wrapper_teacher, self.cfg)
+        if "assistant_masks" in self.batch:
+            weights = assistant_loss_weights([self.batch])
+            if weights is None:
+                raise ValueError("Validation batch has no assistant targets")
+            loss = loss * weights[0]
+        if dist.is_initialized():
+            dist.all_reduce(loss)
+            loss /= dist.get_world_size()
         switch = self.switch
         score = loss.item()
         if score < switch.get("best", float("inf")) - switch.min_delta:

@@ -1,11 +1,15 @@
-from components.cores.attention import attention_options
+from components.cores.attention import CachedAttention, attention_options
 from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
-from transformers.models.llama.modeling_llama import LlamaAttention, LlamaConfig, LlamaRotaryEmbedding, DynamicCache
+from transformers.models.llama.modeling_llama import LlamaAttention, LlamaConfig, LlamaRotaryEmbedding
 
 
-class Mixer(nn.Module):
+class Mixer(CachedAttention):
+    config_cls = LlamaConfig
+    attention_cls = LlamaAttention
+    rotary_cls = LlamaRotaryEmbedding
+
     def __init__(
             self: nn.Module,
             layer_idx: int,
@@ -13,10 +17,13 @@ class Mixer(nn.Module):
             device: torch.device,
             dtype: torch.dtype,
             attn_implementation: str = "flash_attention_2",
+            backbone_rope=None,
             **kwargs
             ):
         super().__init__()
-        self.model_cfg = kwargs
+        self.model_cfg = {**kwargs, **(backbone_rope or {})}
+        if self.model_cfg.get("rope_scaling") is not None:
+            self.model_cfg["rope_scaling"] = dict(self.model_cfg["rope_scaling"])
 
         # Select the attention class based on the configuration
         self.model_cfg["hidden_size"] = d_model
@@ -28,13 +35,13 @@ class Mixer(nn.Module):
         ):
             self.model_cfg["_attn_implementation"] = attn_implementation
         self.model_cfg.setdefault("num_key_value_heads", self.model_cfg["num_attention_heads"])
-        config = LlamaConfig(**self.model_cfg)
+        self.model_cfg.setdefault("num_hidden_layers", layer_idx + 1)
+        config = self.config_cls(**self.model_cfg)
         self.layer_idx = layer_idx
         self.self_attn = apply_module_factory_kwargs(
-            LlamaAttention(config=config, layer_idx=layer_idx), {"device": device, "dtype": dtype}
+            self.attention_cls(config=config, layer_idx=layer_idx), {"device": device, "dtype": dtype}
         )
-        self._attention_mask = None
-        self.rotary_emb = LlamaRotaryEmbedding(config=config, device=device)
+        self.rotary_emb = self.rotary_cls(config=config, device=device)
 
     def forward(
         self,
@@ -47,19 +54,7 @@ class Mixer(nn.Module):
         **kwargs
     ):
 
-        if inference_params is not None:
-            # A slightly hacky way to handle the cache (#layers instances of DynamicCache)
-            if self.layer_idx not in inference_params.key_value_memory_dict:
-                # Initialize the cache for the current layer
-                inference_params.key_value_memory_dict[self.layer_idx] = {}
-            if "past_key_value" not in inference_params.key_value_memory_dict[self.layer_idx]:
-                # Initialize the past key value cache
-                inference_params.key_value_memory_dict[self.layer_idx]['past_key_value'] = DynamicCache()
-            # Retrieve the cache for the current layer
-            past_key_value = inference_params.key_value_memory_dict[self.layer_idx]['past_key_value']
-        else:
-            past_key_value = None
-
+        past_key_value = self.attention_cache(inference_params)
         # Prepare the cache position
         past_seen_tokens = past_key_value.get_seq_length(self.layer_idx) if past_key_value is not None else 0
         cache_position = torch.arange(past_seen_tokens, past_seen_tokens + hidden_states.size(1), device=hidden_states.device)
@@ -100,8 +95,4 @@ class Mixer(nn.Module):
             **kwargs,
         )
 
-        # assert past_key_value is None, "Past key value is not supported"
         return {"hidden_states": attn_output, "transfer_matrix": attn_weights}
-
-    def allocate_inference_cache(self, *args, **kwargs):
-        return DynamicCache()

@@ -1,6 +1,25 @@
-"""Document boundaries shared by HF teachers and retained attention layers."""
+"""Cache and document boundaries for retained attention and HF teachers."""
 import torch
+from transformers import DynamicCache
 from transformers.masking_utils import find_packed_sequence_indices
+
+
+ROPE_FIELDS = ("rope_theta", "rope_scaling", "max_position_embeddings", "partial_rotary_factor")
+
+
+class CachedAttention(torch.nn.Module):
+    """Keep the HF cache alongside any recurrent state on the same layer."""
+
+    def allocate_inference_cache(self, *args, **kwargs):
+        return {"past_key_value": DynamicCache()}
+
+    def attention_cache(self, inference_params):
+        if inference_params is None:
+            return None
+        cache = inference_params.key_value_memory_dict.setdefault(self.layer_idx, {})
+        if "past_key_value" not in cache:
+            cache.update(self.allocate_inference_cache())
+        return cache["past_key_value"]
 
 
 def attention_options(positions, dtype, backend, *, past=0, causal=False):

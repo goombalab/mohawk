@@ -42,7 +42,7 @@ class Normalize(nn.Module):
 class DoubleMixerBlock(nn.Module):
     """Retained attention slots followed by complementary recurrent slots."""
 
-    def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
+    def __init__(self, d_model, config, factory_kwargs, layer_idx, backbone_rope=None, **kwargs):
         super().__init__()
         self.d_model = d_model
         self.config = config
@@ -71,8 +71,8 @@ class DoubleMixerBlock(nn.Module):
                 d_model=self.d_model,
                 layer_idx=layer_idx,
                 **kwargs,
-                # Transformers checks for a plain dict when selecting scaled RoPE.
-                **config.attn_layer.input.to_dict(),
+                backbone_rope=backbone_rope,
+                **config.attn_layer.input,
                 **factory_kwargs
             )
 
@@ -114,34 +114,11 @@ class DoubleMixerBlock(nn.Module):
         self.out_proj = nn.Linear(d_model, d_model, bias=False, **factory_kwargs)
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
-        ssm_cache = self.mixer1.allocate_inference_cache(
-            batch_size, max_seqlen, dtype=dtype, **kwargs
-        ) if self.mixer1 is not None else {}
-        if isinstance(ssm_cache, dict):
-            cache = dict(ssm_cache)
-        else:
-            cache = {"mixer1": ssm_cache}
-        if hasattr(self, "mixer2"):
-            attn_cache = self.mixer2.allocate_inference_cache(
-                batch_size, max_seqlen, dtype=dtype, **kwargs
-            )
-            if isinstance(attn_cache, dict):
-                cache.update(attn_cache)
-            elif attn_cache is not None:
-                cache["past_key_value"] = attn_cache
-
+        cache = {}
+        for mixer in (self.mixer1, getattr(self, "mixer2", None)):
+            if mixer is not None:
+                cache.update(mixer.allocate_inference_cache(batch_size, max_seqlen, dtype=dtype, **kwargs))
         return cache
-
-    def apply_mixers(self, hidden_states, **kwargs):
-        x = self.input_layernorm(hidden_states)
-        recurrent = self.mixer1(x, **kwargs)["hidden_states"] if self.ssm_heads else None
-        if not self.att_heads:
-            return self.out_proj(recurrent)
-        attention = self.mixer2(x, **kwargs)["hidden_states"]
-        if recurrent is None:
-            return self.out_proj(attention)
-        aligned = self.normalize(attention, recurrent)
-        return self.out_proj(torch.cat((aligned, recurrent), dim=-1))
 
     def forward(
         self,
@@ -151,17 +128,28 @@ class DoubleMixerBlock(nn.Module):
         inference_params=None,
         **kwargs
     ):
-        run_mlp = kwargs.pop('run_mlp_component', True)
-        mixed = self.apply_mixers(
-            hidden_states,
-            position_ids=position_ids,
-            position_embeddings=position_embeddings,
-            inference_params=inference_params,
-            **kwargs
-        ).to(hidden_states.dtype)
-
+        run_mlp = kwargs.pop("run_mlp_component", True)
+        x = self.input_layernorm(hidden_states)
+        options = dict(position_ids=position_ids, position_embeddings=position_embeddings,
+                       inference_params=inference_params, **kwargs)
+        # Both the output projection and visualization use attention-first order.
+        recurrent = self.mixer1(x, **options) if self.ssm_heads else None
+        attention = self.mixer2(x, **options) if self.att_heads else None
+        branches = [part for part in (attention, recurrent) if part is not None]
+        if len(branches) == 1:
+            mixed = branches[0]["hidden_states"]
+        else:
+            r = recurrent["hidden_states"]
+            mixed = torch.cat((self.normalize(attention["hidden_states"], r), r), dim=-1)
+        mixed = self.out_proj(mixed).to(hidden_states.dtype)
+        outputs = {}
+        if options.get("return_mixer_matrix"):
+            matrices = [part.get("transfer_matrix") for part in branches]
+            if any(matrix is None for matrix in matrices):
+                raise ValueError("Retrieval matrices require eager attention and a full sequence")
+            outputs["transfer_matrix"] = torch.cat(matrices, dim=1) if len(matrices) > 1 else matrices[0]
         if not run_mlp:
-            return {'hidden_states': mixed}
+            return dict(outputs, hidden_states=mixed)
         hidden_states = hidden_states + mixed
 
         # Fully Connected
@@ -170,4 +158,4 @@ class DoubleMixerBlock(nn.Module):
         hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
 
-        return {"hidden_states": hidden_states}
+        return dict(outputs, hidden_states=hidden_states)

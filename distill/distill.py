@@ -5,6 +5,7 @@ from pathlib import Path
 from dataloaders import configure_epochs, reserve_validation, sequence_length, token_file_config
 from distill.utils import configure_schedule
 from distill.main import distill as distillation_code
+from utils.build_model import load_checkpoint_config
 from utils.config import Config, load_config, compose_config, apply_env_overrides, restore_env_overrides
 from utils.retrieval import resolve_heads
 from distill.distill_steps.registry import REGISTRY
@@ -34,6 +35,19 @@ def configure_teacher_switch(configs):
         length = sequence_length(cfg.TrainDataConfig)
         next_phase.TrainConfig.previous_tokens = train.steps * train.effective_batch_size * length
         train.next_teacher = next_phase.TeacherConfig
+        resume = cfg.LoadConfig.get("scheduler")
+        if resume:
+            # A pipeline overlay has the original settings, while the periodic
+            # checkpoint records validation history and the actual switch step.
+            saved = load_checkpoint_config(resume.path).TrainConfig
+            if (saved.get("next_teacher", {}).get("dir") != train.next_teacher.dir
+                    or saved.get("teacher_switch", {}).get("mode") != switch.mode):
+                raise ValueError("Teacher switch configuration differs from the resumed checkpoint")
+            for key in ("best", "stale"):
+                if key in saved.teacher_switch:
+                    switch[key] = saved.teacher_switch[key]
+            if "switch_step" in saved:
+                train.switch_step = saved.switch_step
         if switch.mode == "fixed":
             continue
         if switch.mode != "plateau" or not math.isfinite(switch.min_delta) or switch.min_delta < 0:

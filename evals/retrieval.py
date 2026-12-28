@@ -62,16 +62,10 @@ class evaluator(EvalAPI):
     def is_better(self, current_best, new):
         return new["eval_score"] > current_best["eval_score"]
 
-    def __call__(self, wrapper_model, **kwargs):
-        model = wrapper_model.model
-        training = model.training
-        model.eval()
-        try:
-            # Training wrappers own autocast and distributed forward calls.
-            forward = wrapper_model if callable(wrapper_model) else model
-            score = kv_retrieval_accuracy(forward, self.data)
-        finally:
-            model.train(training)
+    def _evaluate(self, wrapper_model, **kwargs):
+        # Training wrappers own autocast and distributed forward calls.
+        forward = wrapper_model if callable(wrapper_model) else wrapper_model.model
+        score = kv_retrieval_accuracy(forward, self.data)
         return {"eval_score": score, "kv_accuracy": score}
 
 

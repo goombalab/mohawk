@@ -36,7 +36,7 @@ pip install flash-attn --no-build-isolation
 
 ### Environment Variables
 
-Use environment variables for credentials instead of hardcoding:
+Set credentials in the environment before training or resuming a run. Saved configs, logs, and W&B metadata omit credential fields such as `HF_TOKEN` and `wandb.key`.
 
 - `HF_TOKEN` for private/gated Hugging Face models
 - `WANDB_API_KEY` for experiment tracking
@@ -91,7 +91,7 @@ When stages share a shuffled validation source, keeping the same worker count av
 
 For older checkpoints, update `DistillConfig.type` in a copy of the saved config before resuming. Replace `matrices` with `matrix_orientation`, `hstates` or `sequential_hstates` with `hidden_state_alignment`, `supervised` with `knowledge_distillation`, and `supervised_instruct` with `instruction_tuning`. Keep the paths to the existing checkpoint files.
 
-To resume a phase, use the checkpoint's `config.json` as a standalone config. Set `LoadConfig.model` to a list containing `{path: /path/to/checkpoint}`. Set each of `LoadConfig.optimizer`, `LoadConfig.scheduler` and `LoadConfig.dataloader` to `{path: /path/to/checkpoint}`. Keep the data order, worker count, batch size and world size unchanged. Each rank saves its own data cursor, unfinished packs and position in mixed sources. New checkpoints also save per-rank Python, NumPy, PyTorch and CUDA RNG states and the AMP scaler. Older checkpoints without these files cannot restore stochastic operations exactly. Unfiltered, unshuffled streams use native Hugging Face checkpoints. For filtered or shuffled streams, each worker replays consumed documents from the current pass before tokenization to avoid skipped rows and recover the shuffle buffer. This can slow down resumes late in a long pass. Checkpoints made with the previous window shuffle cannot restore the same data order. Omit `LoadConfig.dataloader` to restart the data stream when using those weights. Multi-worker loaders use TorchData snapshots to account for prefetch. New chat checkpoints save buffered rows and validate tokenization and packing settings. You can change the tokenizer batch size on resume if `Tokenize.drop_last` is off. To change the chat template, packing mode or length, start a new stream.
+To resume one phase, use the checkpoint's `config.json` as a standalone config. To resume the Llamba teacher switch and continue into the next phase, use the original pipeline with `--stage knowledge_distillation`. The scheduler checkpoint supplies the plateau history and switch step. Set `LoadConfig.model` to a list containing `{path: /path/to/checkpoint}`. Set each of `LoadConfig.optimizer`, `LoadConfig.scheduler` and `LoadConfig.dataloader` to `{path: /path/to/checkpoint}`. Keep the data order, worker count, batch size and world size unchanged. Each rank saves its own data cursor, unfinished packs and position in mixed sources. New checkpoints also save per-rank Python, NumPy, PyTorch and CUDA RNG states and the AMP scaler. Older checkpoints without these files cannot restore stochastic operations exactly. Unfiltered, unshuffled streams use native Hugging Face checkpoints. For filtered or shuffled streams, each worker replays consumed documents from the current pass before tokenization to avoid skipped rows and recover the shuffle buffer. This can slow down resumes late in a long pass. Checkpoints made with the previous window shuffle cannot restore the same data order. Omit `LoadConfig.dataloader` to restart the data stream when using those weights. Multi-worker loaders use TorchData snapshots to account for prefetch. New chat checkpoints save buffered rows and validate tokenization and packing settings. You can change the tokenizer batch size on resume if `Tokenize.drop_last` is off. To change the chat template, packing mode or length, start a new stream.
 
 ### Method and interpretation
 
@@ -204,25 +204,24 @@ python evals/benchmark.py --dir <checkpoint_or_hf_model_dir> --tasks mmlu
   Copies selected attention heads from a teacher to a hybrid student. Accepts a retrieval pipeline via `--config` and saves the initialized student under `--output`.
 
 - `tools/benchmark_throughput.py`
-  CUDA-graph throughput microbenchmark. This script is research-oriented and currently contains model-specific assumptions and hardcoded defaults.
+  CUDA throughput benchmark using pretrained weights, including Codestral and Falcon-Mamba. Only `--llamba-config-only` uses random weights. Native recurrent models use CUDA graphs when supported.
 
 - `tools/visualize_attention.py`
-  Produces attention heatmaps for manually selected heads on a fixed example. Useful for qualitative inspection, not automated evaluation.
+  Plots attention heads and recurrent transfer matrices on a fixed example. For retrieval models, `--heads` selects layer and slot pairs in projection order, with retained attention heads first and recurrent slots afterward.
 
-- `generation/generate.py`
+- `tools/generate.py`
   Inference/sampling script with timing output.
 
 ## Repository Layout
 
 ```text
 mohawk/
-├── components/          # Blocks, mixers, LM heads
+├── components/          # Blocks, mixers, LM heads and recurrent decoding
 ├── configs/             # Train/eval architecture recipes
 ├── dataloaders/         # Sources, collators, packing, mixing and checkpointing
 ├── distill/             # Run orchestration and objective steps
 ├── evals/               # Evaluation entrypoints and adapters
-├── external_models/     # External model definitions integrated here
-├── generation/          # Text generation utilities
+├── tools/               # Generation, benchmarking and visualization
 ├── training_wrapper/    # DDP/FSDP/centralized wrappers
 ├── utils/               # Config, logging, init, distributed helpers
 └── run.py               # Main training entrypoint

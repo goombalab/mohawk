@@ -9,19 +9,15 @@ def Registry(name):
 REGISTRY = {
 
     # LMHeads
-    "mixer_seq_simple": "components.LMHeads.mixer_seq_simple.LMHeadModel",
     "LayeredMambaLM": "components.LMHeads.LayeredMambaLM.LMHeadModel",
-    "LlamaForCausalLM": "components.LMHeads.LlamaForCausalLM.LlamaForCausalLM",
 
 
     # MixerModels
     "LlamaModel": "components.MixerModels.LlamaModel.MixerModel",
     "Qwen2Model": "components.MixerModels.Qwen2Model.MixerModel",
-    "MixerModelRotary": "components.MixerModels.MixerModelRotary.MixerModel",
 
 
     # Blocks
-    "OriginalBlock": "components.blocks.OriginalBlock.Block",
     "MambaPhi": "components.blocks.MambaPhi.Block",
     "LlamaBlock": "components.blocks.LlamaBlock.Block",
     "Qwen2Block": "components.blocks.Qwen2Block.Block",
@@ -36,7 +32,7 @@ REGISTRY = {
     "Qwen2Attention": "components.cores.Qwen2Attention.Mixer",
     "LlamaAttention": "components.cores.LlamaAttention.Mixer",
     "PhiAttention": "components.cores.phi_attention.Mixer",
-    "DiscreteMamba2Rotary": "components.cores.discrete_mamba2_rotary.Mixer",
+    "DiscreteMamba2Rotary": "components.cores.discrete_mamba2.RotaryMixer",
     "FalconMambaMixer": "transformers.models.falcon_mamba.modeling_falcon_mamba.FalconMambaMixer",
 
 }

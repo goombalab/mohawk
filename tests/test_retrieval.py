@@ -72,7 +72,13 @@ def test_gqa_transfer_and_single_shared_projection(family, config_cls):
     aligned = aligned * (r.std(-1, keepdim=True) + 1e-5) + r.mean(-1, True)
     first, second = aligned.chunk(2, -1)
     expected = teacher.o_proj(torch.cat([r, second, first], -1))
-    torch.testing.assert_close(model.apply_mixers(x), expected)
+    torch.testing.assert_close(model(x, run_mlp_component=False)["hidden_states"], expected)
+    result = model(x, return_mixer_matrix=True)
+    matrices = result["transfer_matrix"]
+    assert matrices.shape == (2, 4, 7, 7)
+    torch.testing.assert_close(matrices[:, :2], model.mixer2(normed, return_mixer_matrix=True)["transfer_matrix"])
+    torch.testing.assert_close(matrices[:, 2:], model.mixer1(normed, return_mixer_matrix=True)["transfer_matrix"])
+    torch.testing.assert_close(result["hidden_states"], model(x)["hidden_states"], atol=0, rtol=0)
 
 
 def test_cache_accounting_and_group_means():
@@ -162,7 +168,7 @@ def test_registered_retrieval_restores_best_score_and_train_mode(tmp_path, monke
     monkeypatch.setattr(retrieval, "kv_retrieval_accuracy", lambda model, data: next(scores))
     cfg = Config(TeacherConfig=Config(dir="local"), EvalConfig=[Config(Evaluation="retrieval", frequency=1)],
                  ManagementConfig=Config(paths=Config(save_dir=str(tmp_path))))
-    student = SimpleNamespace(config=cfg, model=nn.Linear(1, 1), save_weights=lambda: None)
+    student = SimpleNamespace(config=cfg, model=nn.Linear(1, 1), write_checkpoint_files=lambda directory: None, broadcast=lambda path: path)
     loader = SimpleNamespace(state_dict=lambda: {})
     first = Evaluator(cfg, loader, student, None)
     first.set_step(1)

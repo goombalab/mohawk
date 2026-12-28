@@ -66,6 +66,7 @@ class Mixer(nn.Module):
         Other options are all experimental and should not need to be configured
         """
         super().__init__()
+        self.rotary_emb = None
         self.d_model = d_model
         self.d_state = d_state
         self.d_conv = d_conv
@@ -148,10 +149,6 @@ class Mixer(nn.Module):
     def d_output(self):
         return self.d_model
 
-    @property
-    def state_to_tensor(self):
-        return self.layer.state_to_tensor
-
     def forward(self, 
                 u: torch.Tensor,
                 position_ids: torch.Tensor = None,
@@ -175,7 +172,9 @@ class Mixer(nn.Module):
             if inference_params.seqlen_offset > 0:
                 # A single step
                 u = u.squeeze(1) if len(u.shape) == 3 else u
-                out, _ = self.step(u, state)
+                if self.rotary_emb is not None and position_ids is None:
+                    position_ids = torch.full((batch, 1), inference_params.seqlen_offset, device=u.device)
+                out, _ = self.step(u, state, position_ids=position_ids, position_embeddings=kwargs.get("position_embeddings"))
                 out = out.unsqueeze(1) if len(u.shape) == 2 else out
                 return {"hidden_states": out}
             else:
@@ -231,6 +230,9 @@ class Mixer(nn.Module):
         x = rearrange(x, "b l (h n) -> b l h n", h=self.n_v_heads, n=self.headdim)
         B = rearrange(B, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
         C = rearrange(C, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
+
+        if self.rotary_emb is not None:
+            x, B = self._rotate(x, B, position_ids, kwargs.get("position_embeddings"))
 
         use_reference = use_ref_impl or not u.is_cuda or mamba_chunk_scan_combined is None
         if (use_reference or return_mixer_matrix) and self.n_v_heads != self.n_qk_heads:
@@ -327,6 +329,9 @@ class Mixer(nn.Module):
         x = rearrange(x, "b (h s) -> b h s", h=self.n_v_heads)
         B = rearrange(B, "b (h s) -> b h s", h=self.n_qk_heads)
         C = rearrange(C, "b (h s) -> b h s", h=self.n_qk_heads)
+        if self.rotary_emb is not None:
+            x, B = self._rotate(x[:, None], B[:, None], kwargs.get("position_ids"), kwargs.get("position_embeddings"))
+            x, B = x[:, 0], B[:, 0]
 
         state["ssm"] = state["ssm"].to(x.dtype)
         if self.use_ref_impl or not x.is_cuda or selective_state_update is None:
@@ -538,3 +543,41 @@ class Mixer(nn.Module):
 
         self.conv1d.weight = nn.Parameter(weight)
         self.conv1d.bias = nn.Parameter(bias)
+
+
+class RotaryMixer(Mixer):
+    """Rotate values and input-state projections before the shared SSD recurrence."""
+
+    def __init__(self, d_model, expand=1, **kwargs):
+        from components.cores.attention import ROPE_FIELDS
+        from transformers import LlamaConfig
+        from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
+
+        kwargs.setdefault("d_inner", d_model * expand)
+        super().__init__(d_model=d_model, **kwargs)
+        if self.headdim != self.d_state or self.headdim % 2:
+            raise ValueError("Rotary SSD requires equal, even head and state dimensions")
+        config = LlamaConfig(
+            hidden_size=self.d_inner, num_attention_heads=self.n_v_heads, head_dim=self.headdim,
+            **{k: kwargs[k] for k in ROPE_FIELDS if k in kwargs},
+        )
+        self.rotary_emb = LlamaRotaryEmbedding(config, device=kwargs.get("device"))
+
+    def _rotate(self, x, B, positions, embeddings):
+        from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
+
+        # Alignment may supply teacher embeddings with a different head width.
+        if embeddings is None or embeddings[0].size(-1) != self.rotary_emb.inv_freq.numel() * 2:
+            if positions is None:
+                positions = torch.arange(x.size(1), device=x.device)[None]
+            embeddings = self.rotary_emb(x, positions)
+        cos, sin = embeddings
+        pad = x.size(1) - cos.size(1)
+        if pad:
+            cos = F.pad(cos, (0, 0, 0, pad), value=1)
+            sin = F.pad(sin, (0, 0, 0, pad))
+        width = cos.size(-1)
+        q, k = apply_rotary_pos_emb(x[..., :width], B[..., :width], cos, sin, unsqueeze_dim=2)
+        if width == self.headdim:
+            return q, k
+        return torch.cat((q, x[..., width:]), -1), torch.cat((k, B[..., width:]), -1)

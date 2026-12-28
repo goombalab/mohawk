@@ -1,9 +1,11 @@
 """Independent small-tensor references for the distillation targets."""
+from contextlib import ExitStack
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from components.cores.attention import teacher_options
 from components.cores.discrete_mamba2_ref import materialize_mixer, ssd_minimal_discrete
 from distill.distill_steps import hidden_state_alignment, matrix_orientation, knowledge_distillation
 from distill.distill_steps.matrix_orientation import matrix_target
@@ -194,7 +196,6 @@ def test_retained_attention_packed_outputs_and_gradients(module):
 @pytest.mark.parametrize("backend", ["eager", "sdpa"])
 def test_packed_teacher_matches_independent_documents(backend):
     from transformers import LlamaConfig, LlamaForCausalLM
-    from components.cores.attention import teacher_options
 
     model = LlamaForCausalLM(LlamaConfig(num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
                                          hidden_size=16, intermediate_size=32, vocab_size=32,
@@ -301,3 +302,77 @@ def test_response_loss_and_gradients_match_unpadded_rows(monkeypatch, objective)
     expected = (first + second) / 2 if objective == "dpo" else (first + 2 * second) / 3
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, logits)[0], torch.autograd.grad(expected, logits)[0])
+
+
+@pytest.mark.parametrize("family", ["llama", "qwen2", "falcon_mamba"])
+def test_native_teacher_alignment_targets(family, tmp_path, offline):
+    from transformers import AutoConfig
+    from distill.distill_steps.alignment import teacher_states
+    from utils.build_model import build_hf_model
+
+    config = AutoConfig.for_model(
+        family, hidden_size=16, intermediate_size=32, num_hidden_layers=2, vocab_size=32,
+        num_attention_heads=2, num_key_value_heads=1, state_size=4,
+    )
+    config.save_pretrained(tmp_path)
+    teacher = build_hf_model(str(tmp_path), "eager", torch.float32).eval()
+    ids = torch.arange(8).view(2, 4)
+    falcon = family == "falcon_mamba"
+    positions = None if falcon else torch.tensor([[0, 1, 0, 1], [0, 0, 1, 2]])
+    states, rope = teacher_states(teacher, ids, positions)
+
+    # Compare with block outputs directly. HF's final hidden state includes the norm.
+    backbone = teacher.backbone if falcon else teacher.model
+    expected = [teacher.get_input_embeddings()(ids)]
+    with ExitStack() as stack:
+        for layer in backbone.layers:
+            hook = layer.register_forward_hook(lambda module, args, output: expected.append(output))
+            stack.callback(hook.remove)
+        output = teacher(input_ids=ids, use_cache=False, **teacher_options(teacher, positions))
+
+    torch.testing.assert_close(states, expected)
+    assert all(not state.requires_grad for state in states)
+    norm = backbone.norm_f if falcon else backbone.norm
+    torch.testing.assert_close(teacher.lm_head(norm(states[-1])), output.logits)
+    if falcon:
+        assert rope is None
+    else:
+        torch.testing.assert_close(rope, backbone.rotary_emb(expected[0], positions))
+
+
+def test_teacher_hooks_removed_after_failure(monkeypatch, offline):
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from distill.distill_steps.alignment import teacher_states
+
+    model = LlamaForCausalLM(LlamaConfig(hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=1, vocab_size=32))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("interrupted forward")
+
+    monkeypatch.setattr(model.model.layers[0], "forward", fail)
+    with pytest.raises(RuntimeError, match="interrupted forward"):
+        teacher_states(model, torch.arange(4)[None], None)
+    assert not model.model.rotary_emb._forward_hooks
+    assert not model.model.layers[0]._forward_pre_hooks
+    assert not model.model.norm._forward_pre_hooks
+
+
+def test_phi_partial_rope_and_causality(offline):
+    from components.cores.phi_attention import Mixer
+    from transformers.models.phi.modeling_phi import apply_rotary_pos_emb
+
+    mixer = Mixer(layer_idx=0, d_model=16, num_attention_heads=2, partial_rotary_factor=0.5)
+    b, c = torch.randn(2, 1, 8, 16)
+    angles = torch.arange(8)[:, None] * torch.tensor([1.0, 0.01])
+    cos, sin = mixer.rotary_emb(b, torch.arange(8)[None])
+    q, k = (x.view(1, 8, 2, 8).transpose(1, 2) for x in (b, c))
+    qr, kr = apply_rotary_pos_emb(q[..., :4], k[..., :4], cos, sin)
+    for original, rotated in ((q, qr), (k, kr)):
+        x, y, tail = original.split((2, 2, 4), dim=-1)
+        expected = torch.cat((x * angles.cos() - y * angles.sin(),
+                              y * angles.cos() + x * angles.sin(), tail), dim=-1)
+        torch.testing.assert_close(torch.cat((rotated, tail), -1), expected)
+    matrix = mixer(b)["transfer_matrix"]
+    assert not matrix.triu(1).count_nonzero()
+    torch.testing.assert_close(matrix.sum(-1), torch.ones_like(matrix[..., 0]))

@@ -11,7 +11,7 @@ ComponentsConfig:
   input: {vocab_size: 65024, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: false}
   MixerModel:
     name: LlamaModel
-    input: {d_model: 4096, n_layer: 64, lm_head_prenorm: rms}
+    input: {d_model: 4096, n_layer: 64, lm_head_prenorm: rms, norm_epsilon: 1.0e-5}
     Blocks:
     - name: FalconBlock
       n_layers: 64

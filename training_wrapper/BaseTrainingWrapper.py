@@ -1,34 +1,67 @@
 import contextlib
-from pathlib import Path
 from functools import partial
 
 import torch
+import torch.distributed as dist
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     CheckpointImpl,
     apply_activation_checkpointing,
     checkpoint_wrapper,
 )
 
+from utils.config import checkpoint_dir
 from utils.logging import logger
+from utils.distributed import get_device
 
 
 class BaseTrainingWrapper:
-    def __init__(
-            self, 
-            model=None, 
-            optimizer=None, 
-            scheduler=None, 
-            mode="train",
-            *args,
-            **kwargs,
-            ):
+    fullgraph = False
+
+    def __init__(self, config=None, model=None, optimizer=None, scheduler=None, mode="train",
+                 compile_model=False, model_dtype=torch.float32, mixed_precision=False,
+                 weights_from_rank0=False, **kwargs):
+        if mode not in ("train", "inference"):
+            raise ValueError(f"Invalid mode: {mode}")
         self._model = model
+        self.config = config
         self.optimizer = optimizer
         self.scheduler = scheduler
         self.mode = mode
         self.scaler = None
+        self.device = get_device()
+        self.compile_model = compile_model
+        self.model_dtype = getattr(torch, model_dtype) if isinstance(model_dtype, str) else model_dtype
+        self.mixed_precision = mixed_precision and self.model_dtype != torch.bfloat16
+        self.weights_from_rank0 = weights_from_rank0
+        if model is not None and config is not None:
+            self._setup_gradients()
+            self._prepare_model(**kwargs)
+            self.model.train(mode == "train")
+            self._setup_optimizer()
 
-        assert self.mode in ["train", "inference"], f"Invalid mode: {self.mode}"
+    @property
+    def model(self):
+        return self._model
+
+    @property
+    def module(self):
+        return self._model
+
+    def _prepare_model(self, **kwargs):
+        self._setup_mixed_precision()
+        self._model = self._model.to(self.device)
+        if self.mode == "train" and self.config.TrainConfig.get("activation_checkpointing", False):
+            self._checkpoint_layers(getattr(getattr(self._model, "backbone", None), "layers", None))
+        # DDP synchronizes the training model in its constructor. Inference
+        # replicas are unwrapped and still need the rank-zero teacher weights.
+        if self.weights_from_rank0 and self.mode == "inference":
+            self._broadcast_weights_from_rank0()
+        self._compile_model(fullgraph=self.fullgraph)
+
+    @torch.no_grad()
+    def _broadcast_weights_from_rank0(self):
+        for tensor in (*self._model.parameters(), *self._model.buffers()):
+            dist.broadcast(tensor, src=0)
 
     def _setup_gradients(self):
         from distill.utils import setup_gradients
@@ -39,9 +72,6 @@ class BaseTrainingWrapper:
             self._model.requires_grad_(False)
 
     def _setup_mixed_precision(self):
-        if self.mixed_precision and self.model_dtype in {"bfloat16", torch.bfloat16}:
-            logger.warning("Disabling autocast for a model already in bfloat16.")
-            self.mixed_precision = False
         if self.mixed_precision and self.mode == "train":
             if any(p.dtype != torch.float32 for p in self._model.parameters()):
                 raise ValueError("Mixed precision training requires float32 parameters")
@@ -84,7 +114,7 @@ class BaseTrainingWrapper:
         self.scheduler = setup_scheduler(self.optimizer, options, train.n_batches // train.get("accumulation_steps", 1))
         load = self.config.get("LoadConfig")
         if load and load.get("optimizer"):
-            self._restore_optimizer(Path(load.optimizer.path) / "optimizer.pth")
+            self._restore_optimizer(checkpoint_dir(load.optimizer.path) / "optimizer.pth")
         if load:
             self._restore_scheduler(load)
 
@@ -149,23 +179,43 @@ class BaseTrainingWrapper:
             "model": self._model.state_dict(),
         }
 
-    def save_weights(self, path):
-        """
-        Save optimizer state.
-        """
-        logger.info("[TRAINING_WRAPPER] save_weights not implemented.")
-        raise NotImplementedError
+    def _compile_model(self, *, fullgraph=False):
+        if self.compile_model:
+            torch.set_float32_matmul_precision("high")
+            self._model = torch.compile(self._model, backend="inductor", fullgraph=fullgraph)
 
-    def save_optimizer(self):
-        """
-        Save optimizer state.
-        """
-        logger.info("[TRAINING_WRAPPER] save_optimizer not implemented.")
-        raise NotImplementedError
+    def broadcast(self, value, src=0):
+        if not dist.is_initialized():
+            return value
+        if isinstance(value, torch.Tensor):
+            dist.broadcast(value, src=src)
+            return value
+        values = [value]
+        dist.broadcast_object_list(values, src=src)
+        return values[0]
 
-    def save_scheduler(self):
-        """
-        Save scheduler state.
-        """
-        logger.info("[TRAINING_WRAPPER] save_scheduler not implemented.")
-        raise NotImplementedError
+    def _checkpoint_state(self):
+        return self.module.state_dict(), self.optimizer.state_dict() if self.optimizer else None
+
+    def _write_weights(self, directory, writer):
+        from utils.distributed import is_master
+
+        model, optimizer = self._checkpoint_state()
+        if is_master:
+            weights = {k.replace("_orig_mod.", ""): v for k, v in model.items()}
+            writer(weights, save_dir=directory, opt_state=optimizer,
+                   scheduler_state=self.scheduler.state_dict() if self.scheduler else None,
+                   config=self.config)
+
+    def write_checkpoint_files(self, directory):
+        from utils.weights_utils import write_checkpoint_files
+
+        self._write_weights(directory, write_checkpoint_files)
+
+    def save_weights(self, directory=None):
+        from utils.weights_utils import save_weights
+
+        paths = self.config.ManagementConfig.paths
+        directory = directory or paths.save_dir
+        self._write_weights(directory, partial(save_weights, tmp_dir=paths.tmp_dir))
+        return directory

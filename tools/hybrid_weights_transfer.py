@@ -49,9 +49,6 @@ from utils.utils import set_seed
 from utils.config import load_config, Config, apply_env_overrides
 from utils.distributed import get_device
 
-os.environ["LOGURU_LEVEL"] = "DEBUG"
-
-
 from utils.retrieval import resolve_heads, select_heads
 
 

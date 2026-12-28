@@ -18,7 +18,7 @@ from distill.distill_steps.registry import Registry as step_registry
 from utils.init_model import initialize_from_teacher
 from utils.weights_utils import get_model_weights
 from training_wrapper import CentralizedTrainingWrapper
-from generation.generation_mixin import InferenceParams
+from components.generation import InferenceParams
 from utils.build_model import build_local_model, build_n_load_model
 from utils.retrieval import resolve_heads
 from utils.config import Config, load_config
@@ -184,11 +184,24 @@ def check_trained_model(recipe, tmp_path):
     ids = torch.arange(12)[None]
     with torch.no_grad():
         full = model(input_ids=ids).logits
+        if "heads" in model.backbone.config.Blocks[0]:
+            illustrated = model(input_ids=ids, output_attentions=True)
+            assert len(illustrated.all_transfer_matrices) == len(model.backbone.layers)
+            for matrix in illustrated.all_transfer_matrices:
+                assert matrix.shape == (1, 4, 12, 12)
+                assert torch.isfinite(matrix).all()
+            torch.testing.assert_close(illustrated.logits, full, atol=0, rtol=0)
         cache = InferenceParams(max_seqlen=12, max_batch_size=1)
         model(input_ids=ids[:, :-1], inference_params=cache)
         cache.seqlen_offset = 11
         last = model(input_ids=ids[:, -1:], position_ids=torch.tensor([[11]]), inference_params=cache)
     torch.testing.assert_close(last.logits, full[:, -1:])
+    with torch.no_grad():
+        cache = InferenceParams(12, 1, key_value_memory_dict=model.allocate_inference_cache(1, 12))
+        model(input_ids=ids[:, :-1], inference_params=cache)
+        cache.seqlen_offset = 11
+        implicit = model(input_ids=ids[:, -1:], inference_params=cache)
+    torch.testing.assert_close(implicit.logits, full[:, -1:])
 
 
 @pytest.mark.parametrize("recipe", ["Llama/1B/pure", "Phi/1.5B/hybrid", "Qwen2/1.5B/hybrid"])
@@ -389,8 +402,22 @@ def test_plateau_and_checkpoint_resume(tmp_path, monkeypatch, offline):
             loaded.append(cfg.TeacherConfig.attn_implementation)
         return original(cfg, **kwargs)
 
+    # Retain the first periodic save before the next validation replaces it.
+    from shutil import copytree
+
+    before_switch = tmp_path / "before_switch"
+    save = trainer.Evaluator.save
+
+    def snapshot(evaluator, *args, **kwargs):
+        directory = save(evaluator, *args, **kwargs)
+        if Path(directory).name == "latest_distillation" and evaluator.step == 1:
+            copytree(directory, before_switch)
+        return directory
+
     monkeypatch.setattr(trainer, "load_teacher", observe)
-    run_cli(monkeypatch, *args)
+    with monkeypatch.context() as patch:
+        patch.setattr(trainer.Evaluator, "save", snapshot)
+        run_cli(monkeypatch, *args)
     assert loaded == ["eager"]
     out = tmp_path / "out/llamba-1b"
     switched = Config.from_json(out / "3-knowledge_distillation/config.json")
@@ -415,6 +442,23 @@ def test_plateau_and_checkpoint_resume(tmp_path, monkeypatch, offline):
     run_cli(monkeypatch, "--config", str(path))
     restore.assert_called_once()
     assert Path(restore.call_args.args[0]) == saved
+
+    # Resuming through the original pipeline must make the same teacher decision.
+    for checkpoint in (before_switch, saved):
+        cfg.LoadConfig = Config(model=[Config(path=str(checkpoint))], initialize_from_teacher=True,
+                                scheduler=Config(path=str(checkpoint)), optimizer=Config(path=str(checkpoint)),
+                                dataloader=Config(path=str(checkpoint)))
+        cfg.save(args[1])
+        loaded.clear()
+        output = tmp_path / "pipeline_resume" / checkpoint.name
+        run_cli(monkeypatch, *args[:-1], str(output), "--stage", "knowledge_distillation")
+        assert loaded == ["eager"]
+        resumed = output / "llamba-1b/3-knowledge_distillation"
+        restored = Config.from_json(resumed / "config.json").TrainConfig
+        assert restored.switch_step == 2 and restored.teacher_switch == switched.TrainConfig.teacher_switch
+        torch.testing.assert_close(get_model_weights(str(final)), get_model_weights(str(resumed)), atol=0, rtol=0)
+        torch.testing.assert_close(get_model_weights(str(out / "4-knowledge_distillation")),
+                                   get_model_weights(str(resumed.parent / "4-knowledge_distillation")), atol=0, rtol=0)
     torch.testing.assert_close(get_model_weights(str(final)), get_model_weights(str(tmp_path / "resumed")))
     for name in ("optimizer.pth", "scheduler.pth", "dataloader_state_dict.pth"):
         torch.testing.assert_close(torch.load(final / name, weights_only=True),

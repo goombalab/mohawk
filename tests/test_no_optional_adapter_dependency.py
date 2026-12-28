@@ -11,7 +11,6 @@ SEARCH_ROOTS = [
         "dataloaders",
         "distill",
         "evals",
-        "external_models",
         "generation",
         "tests",
         "tools",

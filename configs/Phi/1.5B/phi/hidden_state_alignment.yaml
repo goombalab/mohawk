@@ -1,7 +1,6 @@
 LOAD:
   - ./configs/Phi/1.5B/base/_hidden_state_alignment.yaml
   - ./configs/Phi/1.5B/base/phi.yaml
-  # - ./configs/Phi/1.5B/base/phi_layers.yaml
 
 DistillConfig:
   name: test15_phi_from_phi

@@ -1,7 +1,6 @@
 import contextlib
 import gc
 import time
-from pathlib import Path
 
 import torch
 import torch.distributed as torch_dist
@@ -13,7 +12,7 @@ from utils.weights_utils import DATALOADER_STATE, restore_training_state
 from utils.logging import logger, wandb
 from evals.evaluator import Evaluator
 from utils.utils import set_seed
-from utils.config import Config
+from utils.config import Config, checkpoint_dir
 from distill.distill_steps.registry import Registry
 from distill.utils import configure_schedule, data_metrics, phase_complete
 from utils.init_model import init_student, lazy_init
@@ -69,7 +68,7 @@ def distill(cfg, student_wrapper=None, teacher_wrapper=None):
         train.n_batches = train.get("total_steps", steps) * accumulation_steps
 
         if hasattr(cfg.LoadConfig, "dataloader"):
-            state = torch.load(Path(cfg.LoadConfig.dataloader.path) / DATALOADER_STATE,
+            state = torch.load(checkpoint_dir(cfg.LoadConfig.dataloader.path) / DATALOADER_STATE,
                                map_location="cpu", weights_only=True)
             train_dataloader.load_state_dict(state)
         dataloader_iter = iter(train_dataloader)

@@ -2,11 +2,10 @@ import importlib
 import os
 import torch
 from types import SimpleNamespace
-from utils.config import Config
+from utils.config import Config, checkpoint_dir, load_config
 from transformers import AutoModelForCausalLM, AutoTokenizer, AutoConfig
 from utils.utils import is_valid_hf_model_name
 from utils.logging import logger
-import external_models
 
 
 class LocalHfCacheError(RuntimeError):
@@ -99,12 +98,32 @@ def load_checkpoint_config(directory):
     return cfg
 
 
+def _is_hf_config(cfg):
+    return "model_type" in cfg and "ComponentsConfig" not in cfg
+
+
+def model_backend(model_id, requested="auto"):
+    """Classify resolved checkpoints consistently for training and evaluation."""
+    native = False
+    if os.path.isdir(model_id):
+        cfg = load_checkpoint_config(model_id)
+        native = not _is_hf_config(cfg)
+    backend = "mohawk" if native else "hf"
+    if requested not in ("auto", backend):
+        raise ValueError(f"{model_id!r} requires the {backend} backend, got {requested}")
+    return backend
+
+
 def build_local_model(builder_cfg=None, dtype=None, device=None, **kwargs):
     from components.registry import Registry
 
     if type(builder_cfg) == str:
         assert os.path.exists(builder_cfg), f"Path does not exist: {builder_cfg}"
-        builder_cfg = Config.from_json(builder_cfg)
+        if os.path.basename(builder_cfg) == "config.json":
+            builder_cfg = load_checkpoint_config(os.path.dirname(builder_cfg))
+        else:
+            builder_cfg = load_config(builder_cfg)
+        builder_cfg = builder_cfg.get("ComponentsConfig", builder_cfg)
     
     assert isinstance(builder_cfg, Config), "builder_cfg must be a Config object"
 
@@ -133,21 +152,13 @@ def build_hf_model(
     """
     config = AutoConfig.from_pretrained(model_id)
 
-    if isinstance(config, external_models.LlamaConfig):
-        get_model = external_models.LlamaForCausalLM._from_config
-    elif isinstance(config, external_models.Qwen2Config):
-        get_model = external_models.Qwen2ForCausalLM._from_config
-    elif isinstance(config, external_models.FalconMambaConfig):
-        get_model = external_models.FalconMambaForCausalLM._from_config
-    else:
-        get_model = AutoModelForCausalLM.from_config
-
     try:
-        model = get_model(config, attn_implementation=attn_implementation)
-    except Exception as e:
-        if "flash_attention" in str(e):
-            logger.info(f"{model_id} does not support Flash Attention. Using default attention.")
-        model = get_model(config, attn_implementation="eager")
+        model = AutoModelForCausalLM.from_config(config, attn_implementation=attn_implementation)
+    except (ImportError, ValueError) as exc:
+        if attn_implementation == "eager":
+            raise
+        logger.warning(f"Falling back to eager attention for {model_id}: {exc}")
+        model = AutoModelForCausalLM.from_config(config, attn_implementation="eager")
 
     return model.to(dtype)
 
@@ -206,6 +217,8 @@ def build_model(
 
     if dir is not None and os.path.exists(dir):
         loaded_cfg = load_checkpoint_config(dir)
+        if _is_hf_config(loaded_cfg):
+            return build_hf_model(dir, attn_implementation=attn_implementation, dtype=model_dtype)
         components_cfg = loaded_cfg.get("ComponentsConfig", loaded_cfg)
         dir = None
     
@@ -227,7 +240,7 @@ def build_n_load_model(
     Build a model and load weights for generation.
 
     Returns a small object with a ``.model`` attribute for backwards
-    compatibility with generation/generate.py.
+    compatibility with tools/generate.py.
     """
     model_id = resolve_mohawk_checkpoint(
         model_id, access_token=access_token, local_files_only=kwargs.get("local_files_only", False),
@@ -235,13 +248,13 @@ def build_n_load_model(
     )
     local = os.path.isdir(model_id)
     if local:
-        config_path = os.path.join(model_id, "config.json")
+        config_path = checkpoint_dir(model_id) / "config.json"
         if not os.path.exists(config_path):
             raise ValueError(f"Local model directory is missing config.json: {model_id}")
         loaded_cfg = load_checkpoint_config(model_id)
-    if local and ("model_type" not in loaded_cfg or loaded_cfg.model_type == "llamba"):
+    if local and not _is_hf_config(loaded_cfg):
         if model_dtype in {None, "auto"}:
-            model_dtype = _get_nested_value(loaded_cfg, "TrainConfig", "model_dtype")
+            model_dtype = loaded_cfg.get("TrainConfig", {}).get("model_dtype")
         model_dtype = _resolve_model_dtype(model_dtype)
         components_cfg = loaded_cfg.get("ComponentsConfig", loaded_cfg)
         kwargs.pop("revision", None)
@@ -296,7 +309,9 @@ def _llamba_tokenizer(cfg):
 
 
 def get_tokenizer(model_id, **kwargs):
-    if not os.path.isdir(model_id):
+    if os.path.isdir(model_id):
+        checkpoint_dir(model_id)
+    else:
         model_id = RELEASE_TOKENIZERS.get(model_id, model_id)
     model_source = resolve_hf_model_source(
         model_id,
@@ -305,63 +320,39 @@ def get_tokenizer(model_id, **kwargs):
     try:
         tokenizer = AutoTokenizer.from_pretrained(model_source, **kwargs)
     except Exception as exc:
-        tokenizer_source = _tokenizer_source_from_mohawk_checkpoint(model_source)
+        if "sentencepiece" in str(exc).lower():
+            from transformers import PreTrainedTokenizerFast
+            from transformers.utils.hub import cached_file
+
+            file = cached_file(model_source, "tokenizer.json", local_files_only=kwargs.get("local_files_only", False),
+                               _raise_exceptions_for_missing_entries=False)
+            if file:
+                return PreTrainedTokenizerFast(tokenizer_file=file)
+        tokenizer_source, offline = _checkpoint_tokenizer(model_source)
         if tokenizer_source is None:
             raise ValueError(f"Tokenizer not found for {model_id}.") from exc
-        tokenizer_kwargs = dict(kwargs)
-        if _checkpoint_prefers_local_tokenizer(model_source):
-            tokenizer_kwargs["local_files_only"] = True
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source, **tokenizer_kwargs)
+        if offline:
+            kwargs["local_files_only"] = True
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source, **kwargs)
 
     return tokenizer
 
 
-def _get_nested_value(obj, *keys):
-    for key in keys:
-        if not hasattr(obj, key):
-            return None
-        obj = getattr(obj, key)
-    return obj
-
-
-def _iter_local_configs(path):
-    for filename, loader in [
-        ("config.json", Config.from_json),
-        ("config.yaml", Config.from_yaml),
-        ("config.yml", Config.from_yaml),
-    ]:
-        config_path = os.path.join(path, filename)
-        if os.path.exists(config_path):
-            try:
-                yield loader(config_path)
-            except Exception:
-                continue
-
-
-def _tokenizer_source_from_mohawk_checkpoint(path):
+def _checkpoint_tokenizer(path):
+    """Read the tokenizer and offline policy once, preferring saved JSON."""
     if not os.path.isdir(path):
-        return None
-    for cfg in _iter_local_configs(path):
-        if cfg.get("model_type") == "llamba":
-            return _llamba_tokenizer(cfg)
-        for keys in [
-            ("TrainConfig", "tokenizer"),
-            ("TrainDataConfig", "Tokenize", "tokenizer"),
-            ("TeacherConfig", "tokenizer"),
-        ]:
-            tokenizer_source = _get_nested_value(cfg, *keys)
-            if tokenizer_source:
-                return tokenizer_source
-    return None
-
-
-def _checkpoint_prefers_local_tokenizer(path):
-    if not os.path.isdir(path):
-        return False
-    for cfg in _iter_local_configs(path):
-        local_files_only = _get_nested_value(
-            cfg, "TrainDataConfig", "Tokenize", "local_files_only"
-        )
-        if local_files_only is not None:
-            return bool(local_files_only)
-    return False
+        return None, False
+    directory = checkpoint_dir(path)
+    source = offline = None
+    for name in ("config.json", "config.yaml", "config.yml"):
+        if not (directory / name).is_file():
+            continue
+        cfg = load_checkpoint_config(directory) if name == "config.json" else load_config(directory / name)
+        tokenize = cfg.get("TrainDataConfig", {}).get("Tokenize", {})
+        source = (source or cfg.get("TrainConfig", {}).get("tokenizer") or tokenize.get("tokenizer")
+                  or cfg.get("TeacherConfig", {}).get("tokenizer"))
+        if offline is None:
+            offline = tokenize.get("local_files_only")
+        if source and offline is not None:
+            break
+    return source, bool(offline)

@@ -3,9 +3,7 @@ import os
 
 import numpy
 import torch
-from huggingface_hub import HfApi
 from huggingface_hub.utils import validate_repo_id
-from contextlib import contextmanager
 
 import time
 from huggingface_hub.utils import HfHubHTTPError
@@ -57,19 +55,6 @@ def nested_dict_to_table(data):
 
     return text
 
-# create a contextmanager to load the model weights with 3 tries
-def recurrent_fn(n_tries=3):
-    def decorator(fn):
-        def wrapper(*args, **kwargs):
-            for _ in range(n_tries):
-                try:
-                    return fn(*args, **kwargs)
-                except Exception as e:
-                    logger.error(f"[TRAINING_WRAPPER] Error saving state:\n{e}")
-            return None
-        return wrapper
-    return decorator
-
 def is_valid_hf_model_name(model_name: str) -> bool:
     """
     Check if a model name is valid for Hugging Face.
@@ -91,20 +76,13 @@ def is_valid_hf_model_name(model_name: str) -> bool:
     return True
 
 
-@contextmanager
-def catch_huggingface_http_errors(retries=10, delay=5, raise_on_failure=True):
-    attempt = 0
-    while True:
+def retry_http(fn, *, retries=10, delay=5):
+    """Retry the operation itself, never a generator-based context manager."""
+    for attempt in range(1, retries + 1):
         try:
-            yield
-            break  # Exit the loop if successful
-        except (HfHubHTTPError, requests.exceptions.HTTPError) as e:
-            attempt += 1
-            logger.info(f"[Attempt {attempt}/{retries}] Error: \n{e}\n Retrying in {delay} seconds...")
-            if attempt >= retries and raise_on_failure:
-                logger.info(f"[Attempt {attempt}/{retries}] Error: \n{e}\n Max retries reached. Exiting...")
+            return fn()
+        except (HfHubHTTPError, requests.exceptions.HTTPError):
+            if attempt == retries:
                 raise
-            elif attempt >= retries and not raise_on_failure:
-                logger.info(f"[Attempt {attempt}/{retries}] Error: \n{e}\n Max retries reached. Continuing...")
-                break
+            logger.warning(f"HTTP request failed on attempt {attempt}, retrying in {delay}s")
             time.sleep(delay)

@@ -11,7 +11,6 @@ SEARCH_ROOTS = [
         "dataloaders",
         "distill",
         "evals",
-        "external_models",
         "generation",
         "tests",
         "tools",
@@ -20,10 +19,9 @@ SEARCH_ROOTS = [
     )
 ]
 SEARCH_FILES = [
-    REPO_ROOT / "CONTRIBUTING.md",
     REPO_ROOT / "README.md",
     REPO_ROOT / "requirements.txt",
-    REPO_ROOT / "requirements-ssm-cuda.txt",
+    REPO_ROOT / "requirements-cuda.txt",
 ]
 TEXT_SUFFIXES = {".json", ".md", ".py", ".toml", ".txt", ".yaml", ".yml"}
 

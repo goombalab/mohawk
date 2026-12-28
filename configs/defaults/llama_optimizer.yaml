@@ -1,0 +1,4 @@
+LOAD: [configs/defaults/optimizer.yaml]
+OptimizerConfig:
+  scheduler:
+    warmup_steps: 0.1

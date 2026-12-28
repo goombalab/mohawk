@@ -3,10 +3,9 @@ ComponentsConfig:
   input: {vocab_size: 51200, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: true}
   MixerModel:
     name: LlamaModel
-    input: {d_model: 2048, n_layer: 24, lm_head_prenorm: layer}
+    input: {d_model: 2048, n_layer: 24, lm_head_prenorm: layer, norm_epsilon: 1.0e-5}
     Blocks:
-    - Block:
-      name: MambaPhi
+    - name: MambaPhi
       n_layers: 24
       input: {resid_dropout: 0.0}
       Layer:

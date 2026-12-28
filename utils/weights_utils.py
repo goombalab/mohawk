@@ -1,56 +1,95 @@
-import json
+import random
+import numpy as np
 import os
+import shutil
+import tempfile
+from pathlib import Path
 import torch
 
 from safetensors.torch import save_file, load_file
 from transformers import AutoModelForCausalLM, AutoConfig
-from utils.utils import is_valid_hf_model_name, recurrent_fn
+from utils.utils import is_valid_hf_model_name
 from utils.logging import logger
-from utils.config import Config
+from utils.config import Config, checkpoint_dir
+from utils.distributed import global_rank
 from utils.init_weights import init_ssm_from_attention_layer
 
 
-def get_model_config(path):
-    """
-    Load model config from a checkpoint path.
-    
-    Args:
-        path: Path to model (local directory or HuggingFace model ID)
-        
-    Returns:
-        Config object (or None if config not found)
-    """
-    is_hf_model = is_valid_hf_model_name(path)
-    
-    if is_hf_model:
-        try:
-            config = AutoConfig.from_pretrained(
-                path,
-                cache_dir=os.environ.get("HF_HUB_CACHE", None),
-            )
-            return config
-        except Exception as e:
-            logger.warning(f"Failed to load config from HuggingFace model {path}: {e}")
-            return None
-    elif os.path.exists(os.path.join(path, "config.json")):
-        try:
-            with open(os.path.join(path, "config.json"), "r") as f:
-                config_dict = json.load(f)
-            # Create a simple object to access config attributes
-            class SimpleConfig:
-                def __init__(self, d):
-                    for k, v in d.items():
-                        setattr(self, k, v)
-            return SimpleConfig(config_dict)
-        except Exception as e:
-            logger.warning(f"Failed to load config.json from {path}: {e}")
-            return None
-    else:
-        return None
+DATALOADER_STATE = ("dataloader_state_dict.pth" if global_rank == 0
+                    else f"dataloader_state_dict.rank{global_rank}.pth")
+
+
+RUNTIME_STATE = f"training_state.rank{global_rank}.pth"
+
+
+def publish_checkpoint(stage, target):
+    """Keep the last published files until their replacements are complete."""
+    marker = target / ".incomplete"
+    files = {file.name for file in stage.iterdir()}
+    managed = {"model.safetensors", "pytorch_model.bin", "optimizer.pth", "scheduler.pth", "evaluation.pth"}
+    for pattern in ("training_state.rank*.pth", "dataloader_state_dict*.pth"):
+        managed.update(path.name for path in target.glob(pattern))
+
+    # Rename within the destination filesystem, even for cross-device exports.
+    # Keep a failed rollback on disk with its marker so readers fail closed.
+    previous = Path(tempfile.mkdtemp(dir=target, prefix=".previous-"))
+    incomplete = marker.exists()
+    marker.touch()
+    installed = []
+    try:
+        for name in managed | files:
+            path = target / name
+            if path.exists():
+                path.replace(previous / name)
+        for name in files:
+            installed.append(target / name)
+            shutil.move(stage / name, target / name)
+        marker.unlink()
+    except BaseException:
+        for path in installed:
+            path.unlink(missing_ok=True)
+        for path in previous.iterdir():
+            path.replace(target / path.name)
+        if not incomplete:
+            marker.unlink()
+        previous.rmdir()
+        raise
+    shutil.rmtree(previous)
+
+
+def save_training_state(directory, wrapper):
+    """Save rank-local randomness alongside distributed model checkpoints."""
+    algorithm, keys, *tail = np.random.get_state()
+    scaler = getattr(wrapper, "scaler", None)
+    state = dict(python=random.getstate(), numpy=(algorithm, keys.tolist(), *tail),
+                 torch=torch.get_rng_state(), scaler=scaler.state_dict() if scaler is not None else None)
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state()
+    torch.save(state, os.path.join(directory, RUNTIME_STATE))
+
+
+def restore_training_state(directory, wrapper):
+    path = checkpoint_dir(directory) / RUNTIME_STATE
+    if not os.path.isfile(path):
+        logger.warning("Checkpoint has no rank-local RNG or scaler state")
+        return
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    scaler = getattr(wrapper, "scaler", None)
+    if scaler is not None and state["scaler"]:
+        scaler.load_state_dict(state["scaler"])
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state(state["cuda"])
 
 
 def get_model_weights(path, model_dtype=torch.float32):
+    from utils.build_model import resolve_mohawk_checkpoint
+
     assert path is not None, "Path is None."
+    path = resolve_mohawk_checkpoint(path)
+    checkpoint_dir(path)
     is_hf_model = is_valid_hf_model_name(path)
 
     # Get model weights
@@ -62,7 +101,7 @@ def get_model_weights(path, model_dtype=torch.float32):
     elif os.path.exists(os.path.join(path, "pytorch_model.bin")):
         logger.warning(f"Binary model weights found at {path}, consider using SafeTensors.")
         model_weights = torch.load(
-            f=os.path.join(path, "pytorch_model.bin"), 
+            f=os.path.join(path, "pytorch_model.bin"), weights_only=True,
             map_location="cpu"
         )
     elif is_hf_model:
@@ -85,7 +124,7 @@ def filter_keys(
     model_weights,
     black_list=[],
     white_list=None,
-    rename={},
+    rename=None,
 ):
     """
     Filter model keys.
@@ -131,7 +170,10 @@ def _load_ssm_from_attention(model, item, model_dtype):
     logger.info(f"Initializing SSM from attention in {item.path}")
     try:
         # Load teacher config to get head_dim
-        teacher_config = get_model_config(item.path)
+        from utils.build_model import load_checkpoint_config
+
+        teacher_config = (load_checkpoint_config(item.path) if os.path.isdir(item.path)
+                          else AutoConfig.from_pretrained(item.path))
         
         # Extract head_dim from config
         head_dim = None
@@ -240,18 +282,19 @@ def _load_standard_weights(model, item, model_dtype):
     
     Args:
         model: Model to load weights into (modified in-place)
-        item: Load config item with path, black_list, white_list, rename, etc.
+        item: Load config item with path or in-memory state_dict, plus key filters and renames.
         model_dtype: Model dtype
     
     Returns:
         tuple: (loaded_keys, missing_keys) - Lists of keys that were loaded and missing
     """
-    if item.path is None:
-        return [], []
-
-    # Get model weights & filter keys
+    source = item.get("path", "in-memory state")
+    weights = item.get("state_dict")
+    if weights is None:
+        weights = get_model_weights(item.path, model_dtype)
+    # Use the same mappings and strictness for checkpoints and in-memory sources.
     model_weights = filter_keys(
-        model_weights=get_model_weights(item.path, model_dtype),
+        model_weights=weights,
         black_list=item.get("black_list", []), 
         white_list=item.get("white_list", None),
         rename=item.get("rename", {}),
@@ -259,31 +302,35 @@ def _load_standard_weights(model, item, model_dtype):
 
     # Load model weights (strictness enforced manually below)
     result = model.to("cpu").load_state_dict(model_weights, strict=False)
-    loaded_keys = {
-        k: v for k, v in model.state_dict().items() if k not in result.missing_keys
-    }
+    # HF SafeTensors stores one copy per tied parameter. Only count a missing
+    # alias as loaded if its exact parameter was populated by another key.
+    state = model.state_dict(keep_vars=True)
+    if result.missing_keys:
+        populated = {id(state[key]) for key in model_weights.keys() & state.keys()}
+        result.missing_keys[:] = [key for key in result.missing_keys if id(state[key]) not in populated]
+    loaded_keys = {k: v for k, v in state.items() if k not in result.missing_keys}
     all_loaded_keys = list(loaded_keys.keys())
     all_missing_keys = list(result.missing_keys)
     total_model_keys = len(model.state_dict())
 
     # Log results
     logger.info(
-        f"Succesfully loaded from {item.path}: \
+        f"Succesfully loaded from {source}: \
         \n - Loaded keys: {len(loaded_keys)} \
         \n - Missing keys: {len(result.missing_keys)} \
         \n - Unexpected keys: {len(result.unexpected_keys)} \
         \n - Total model keys: {total_model_keys}"
     )
     logger.debug(
-        f"Successfully loaded the following keys from {item.path}:\n"
+        f"Successfully loaded the following keys from {source}:\n"
         + "\n".join(list(loaded_keys.keys()))
     )
     logger.debug(
-        f"MISSING KEYS: Could not load the following keys from {item.path}\n"
+        f"MISSING KEYS: Could not load the following keys from {source}\n"
         + "\n".join(result.missing_keys)
     )
     logger.debug(
-        f"UNEXPECTED KEYS: The following keys were not expected from {item.path}\n"
+        f"UNEXPECTED KEYS: The following keys were not expected from {source}\n"
         + "\n".join(result.unexpected_keys)
     )
 
@@ -332,10 +379,12 @@ def load_weights(
         assert isinstance(item, dict) or isinstance(item, Config), "item must be a dict or Config."
 
         # Get loader type (default to weights_loader for backward compatibility)
+        if isinstance(item, dict):
+            item = Config(**item)
         loader_type = item.get("type", "weights_loader")
         
         # Skip if path is None (unless it's init_ssm_from_attention which uses path differently)
-        if item.path is None and loader_type != "init_ssm_from_attention":
+        if item.get("path") is None and "state_dict" not in item and loader_type != "init_ssm_from_attention":
             continue
 
         # Handle different loader types
@@ -362,49 +411,25 @@ def load_weights(
     
     return model, all_loaded_keys, all_missing_keys
 
-@recurrent_fn(n_tries=3)
-def save_weights(model_state, tmp_dir, save_dir, opt_state=None, scheduler_state=None, config=None, safe_tensors=True):
-    # Save weights at tmp_dir
-    filename = "model.safetensors" if safe_tensors else "pytorch_model.bin"
-    _save_dict(model_state, tmp_dir, save_dir, filename, safe_tensors)
-
-    # Save the optimizer state
-    _save_dict(opt_state, tmp_dir, save_dir, "optimizer.pth", False)
-    
-    # Save scheduler state
-    _save_dict(scheduler_state, tmp_dir, save_dir, "scheduler.pth", False)
-
-    # Save the config at tmp_dir
-    with open(os.path.join(save_dir, "config.json"), "w") as f:
-        f.write(json.dumps(config.to_dict()).replace("\\n", "\n"))
-
-    logger.info(f"[TRAINING_WRAPPER] Checkpoint saved successfully at {save_dir}")
-    return save_dir
-
-def _save_dict(state_dict, tmp_dir, save_dir, filename, safe_tensors=True):
-    def move_to_cpu(obj):
-        if isinstance(obj, torch.Tensor):
-            return obj.cpu()
-        elif isinstance(obj, dict):
-            return {k: move_to_cpu(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [move_to_cpu(v) for v in obj]
-        else:
-            return obj
-
-    if state_dict is None:
-        return None
-    assert isinstance(state_dict, dict), "State must be a dictionary."
+def write_checkpoint_files(model_state, save_dir, opt_state=None, scheduler_state=None, config=None, safe_tensors=True):
+    """Write into an unpublished directory owned by the checkpoint coordinator."""
+    stage = Path(save_dir)
     if safe_tensors:
-        assert all(isinstance(v, (torch.Tensor)) for v in state_dict.values()), \
-            "SafeTensors requires all values to be torch.Tensor (flat dictionary)."
+        save_file({k: v.detach().cpu().contiguous() for k, v in model_state.items()}, stage / "model.safetensors")
+    else:
+        torch.save(model_state, stage / "pytorch_model.bin")
+    for name, state in (("optimizer", opt_state), ("scheduler", scheduler_state)):
+        if state is not None:
+            torch.save(state, stage / f"{name}.pth")
+    config.save(stage / "config.json")
 
-    os.makedirs(tmp_dir, exist_ok=True)
-    save_func = save_file if safe_tensors else torch.save
-    state_dict = move_to_cpu(state_dict)
-    save_func(state_dict, os.path.join(tmp_dir, filename))
 
-    # Move to save_dir
-    os.makedirs(save_dir, exist_ok=True)
-    os.system(f"mv -f {tmp_dir}/* {save_dir}")
+def save_weights(model_state, tmp_dir, save_dir, opt_state=None, scheduler_state=None, config=None, safe_tensors=True):
+    """Publish a standalone export without reusing any previous training state."""
+    target = Path(save_dir)
+    target.mkdir(parents=True, exist_ok=True)
+    Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=tmp_dir) as tmp:
+        write_checkpoint_files(model_state, tmp, opt_state, scheduler_state, config, safe_tensors)
+        publish_checkpoint(Path(tmp), target)
     return save_dir

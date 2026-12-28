@@ -1,9 +1,40 @@
+import re
 import json
 import os
+from pathlib import Path
 from collections.abc import Mapping
 from functools import reduce
 
 import yaml
+
+
+REFERENCE = re.compile(r"\$\{([^{}]+)\}")
+
+
+# Preserve runtime credentials during composition, but never persist them.
+_CREDENTIAL = re.compile(
+    r"(?:^|_)(?:api_?key|access_key(?:_id)?|secret(?:_access_key|_key)?|password|passwd|private_key|"
+    r"(?:hf|hub|access|api|auth|bearer|refresh)_token)$|^token$",
+    re.IGNORECASE,
+)
+
+
+class _SecretReference(str):
+    """Keep a resolved string usable at runtime while marking it for redaction."""
+
+
+def _sensitive(key, parent):
+    return ((parent == "wandb" and key == "key")
+            or (parent == "env_vars" and key.upper().endswith("_TOKEN"))
+            or key.lower() == "authorization"
+            or _CREDENTIAL.search(key))
+
+
+def checkpoint_dir(directory):
+    path = Path(directory)
+    if (path / ".incomplete").exists():
+        raise RuntimeError(f"Incomplete checkpoint: {directory}")
+    return path
 
 
 class Config(Mapping):
@@ -34,29 +65,30 @@ class Config(Mapping):
     
     def save(self, path):
         with open(path, "w") as f:
-            f.write(self.to_json())
-    
-    def load(self, path):
-        with open(path, "r") as f:
-            data = json.load(f)
-        return Config.from_dict(data)
-
-    def to_dict(self):
-        final_dict = {}
-        for key, value in self.__dict__.items():
-            if isinstance(value, Config):
-                final_dict[key] = value.to_dict()
-            elif isinstance(value, list):
-                final_dict[key] = [
-                    item.to_dict() if isinstance(item, Config) else item
-                    for item in value
-                ]
+            if str(path).endswith((".yaml", ".yml")):
+                yaml.safe_dump(self.to_dict(redact=True), f, sort_keys=False)
             else:
-                final_dict[key] = value
-        return final_dict
+                f.write(self.to_json())
 
-    def to_json(self, ident=4, sort_keys=True):
-        return yaml.dump(self.to_dict(), indent=ident, sort_keys=sort_keys)
+    @classmethod
+    def load(cls, path, **kwargs):
+        return load_config(path, **kwargs)
+
+    def to_dict(self, *, redact=False):
+        def convert(value, parent=None):
+            if redact and isinstance(value, _SecretReference):
+                return "[REDACTED]"
+            if isinstance(value, Mapping):
+                return {key: convert(item, key) for key, item in value.items()
+                        if not (redact and _sensitive(key, parent))}
+            if isinstance(value, (list, tuple)):
+                return [convert(item) for item in value]
+            return value
+
+        return convert(self)
+
+    def to_json(self, ident=4, sort_keys=False):
+        return json.dumps(self.to_dict(redact=True), indent=ident, sort_keys=sort_keys, ensure_ascii=False)
 
     def get(self, key, default=None):
         return getattr(self, key, default)
@@ -68,23 +100,9 @@ class Config(Mapping):
         return setup_config(_dict)
 
     @classmethod
-    def from_yaml(cls, path):
-        with open(path, "r") as f:
-            return cls.from_dict(yaml.load(f, Loader=yaml.FullLoader))
-
-    @classmethod
     def from_json(cls, path):
-        with open(path, "r") as f:
-            return cls.from_dict(json.load(f))
-
-    @classmethod
-    def from_file(cls, path):
-        if path.endswith(".yaml"):
-            return cls.from_yaml(path)
-        elif path.endswith(".json"):
-            return cls.from_json(path)
-        else:
-            raise ValueError("Only YAML and JSON files are supported")
+        # HF checkpoint metadata is literal JSON, not a YAML overlay.
+        return cls.from_dict(_read_config(path))
 
     def iterate_items(self, root=""):
         """
@@ -99,29 +117,41 @@ class Config(Mapping):
 
 
 def setup_config(cfg):
-    """
-    Recursively turns the config dictionary into a dataclass
-    """
-    if not any(isinstance(cfg, t) for t in [dict, list, tuple, Config]):
-        return cfg
-    for key, value in cfg.items():
-        if any(isinstance(value, t) for t in [dict, Config]):
-            cfg[key] = setup_config(cfg=value)
-        elif isinstance(value, list):
-            cfg[key] = [setup_config(item) for item in value]
-        elif isinstance(value, tuple):
-            cfg[key] = tuple(setup_config(item) for item in value)
-    return Config(**cfg)
+    if isinstance(cfg, Mapping):
+        return Config(**{key: setup_config(value) for key, value in cfg.items()})
+    if isinstance(cfg, (list, tuple)):
+        return type(cfg)(setup_config(value) for value in cfg)
+    return cfg
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    pass
+
+
+def _load_yaml(loader, node):
+    if isinstance(node, yaml.MappingNode):
+        options = loader.construct_mapping(node)
+        loaded = _load_config(options["path"])[options["section"]]
+        return {"reset": True, **loaded} if options.get("reset") else loaded
+    return _load_config(node.value)
+
+
+_ConfigLoader.add_constructor("!load_yaml", _load_yaml)
+
+
+def _read_config(path):
+    path = Path(path)
+    checkpoint_dir(path.parent)
+    with path.open() as f:
+        if path.suffix == ".json":
+            return json.load(f)
+        if path.suffix in (".yaml", ".yml"):
+            return yaml.load(f, Loader=_ConfigLoader)
+        raise ValueError("Only YAML and JSON files are supported")
 
 
 def _load_config(config_path):
-    """
-    Recursively load the config file and its dependencies
-    """
-    assert os.path.exists(config_path), f"Config file not found: {config_path}"
-    with open(config_path, "r") as f:
-        lines = f.readlines()
-    config = yaml.load("".join(lines), Loader=yaml.FullLoader)
+    config = _read_config(config_path)
     final_config = {}
     for path in config.pop("LOAD", []):
         # if LOAD : _path_ -> load the file (recursively)
@@ -133,76 +163,61 @@ def _load_config(config_path):
     )
     return final_config
 
-def replace_value(config: Config, value: str, CONSTANTS: dict):
-    """
-    Replace the value with the config value
-    """
-    while "${" in str(value):
-        # get the key
-        start = value.find("${")
-        end = value.find("}")
-        key = value[start + 2 : end]
+def resolve_value(value, root, constants, active=()):
+    """Resolve typed references after stage composition, rejecting cyclic references."""
+    if isinstance(value, Config):
+        return Config(**{key: resolve_value(item, root, constants, active) for key, item in value.items()})
+    if isinstance(value, list):
+        return [resolve_value(item, root, constants, active) for item in value]
+    if not isinstance(value, str) or "${" not in value:
+        return value
+
+    secret = isinstance(value, _SecretReference)
+
+    def lookup(match):
+        nonlocal secret
+        key = match.group(1)
+        if key in active:
+            raise ValueError(f"Cyclic configuration reference: {key}")
         try:
-            _config = config
-            _config = reduce(
-                lambda cfg, key: cfg.__getitem__(key), key.split("."), _config
-            )
-        except AttributeError:
-            if key in CONSTANTS:
-                _config = CONSTANTS.get(key, None)
-            else:
-                raise ValueError(f"Key not found: {key}")
-            
-        # replace the value
-        # value = value[:start] + str(_config) + value[end + 1 :]
-        # value = dtype(value[:start]) + _config + dtype(value[end + 1 :])
-        if len(value[:start]) > 0:
-            _config = value[:start] + type(value[:start])(_config)
-        if len(value[end + 1 :]) > 0:
-            _config = type(value[end + 1 :])(_config) + value[end + 1 :]
-        value = _config
+            item = reduce(lambda obj, name: obj[name], key.split("."), root)
+        except (KeyError, AttributeError):
+            if key not in constants:
+                raise ValueError(f"Key not found: {key}") from None
+            item = constants[key]
+        resolved = resolve_value(item, root, constants, (*active, key))
+        parent, _, name = key.rpartition(".")
+        # A whole-section alias loses its original parent name (e.g. wandb.key).
+        if isinstance(resolved, Config):
+            for field, child in resolved.items():
+                if _sensitive(field, name) and isinstance(child, str):
+                    resolved[field] = _SecretReference(child)
+        if _sensitive(name, parent.split(".")[-1]) or isinstance(resolved, _SecretReference):
+            secret = True
+        return resolved
 
-    return value
-
-
-def interpolate(config, _config, CONSTANTS):
-    """
-    Interpolate the config values with the root config
-    
-    Args:
-    - config: the config to interpolate
-    - _config: the root config
-    - CONSTANTS: the constants to interpolate
-
-    For example:
-    ${root.key} -> config.root.key
-    """
-    if not isinstance(config, Config):
-        return config
-    for key, value in config.items():
-        if isinstance(value, Config):
-            config[key] = interpolate(value, _config, CONSTANTS)
-        elif isinstance(value, list):
-            config[key] = [interpolate(item, _config, CONSTANTS) for item in value]
-        elif isinstance(value, str) and "${" in value:
-            value = replace_value(_config, value, CONSTANTS)
-            config[key] = value
-
-    return config
+    match = REFERENCE.fullmatch(value)
+    resolved = lookup(match) if match else REFERENCE.sub(lambda m: str(lookup(m)), value)
+    return _SecretReference(resolved) if secret and isinstance(resolved, str) else resolved
 
 
-def load_config(config_path, CONSTANTS={}):
+def load_config(config_path, CONSTANTS=None, *, resolve=True):
     """
     Load the config file
     """
-    # !!load should be a custom tag that nests the loaded config
-    def anon(loader, node):
-        return _load_config(node.value)
-    yaml.add_constructor(u'!load_yaml', anon)
     config = _load_config(config_path)
     config = Config.from_dict(config)
-    config = interpolate(config, config, CONSTANTS)
-    return config
+    return resolve_config(config, CONSTANTS) if resolve else config
+
+
+def resolve_config(config, constants=None):
+    return resolve_value(config, config, {"slurm_job_id": "0", **(constants or {})})
+
+
+def compose_config(base, overlay, constants=None):
+    """Merge before resolving references, using the same rules as LOAD."""
+    values = recursive_update(base.to_dict(), overlay.to_dict())
+    return resolve_config(Config.from_dict(values), constants)
 
 
 def recursive_update(state, u):
@@ -213,10 +228,12 @@ def recursive_update(state, u):
     Precedence: u over d
     """
     assert isinstance(state, dict) and isinstance(u, dict), "Both d and u must be dictionaries"
+    if u.get("reset") is True:
+        state = {}
     for k, v in u.items():
         value = state.get(k, None)
         if k == "reset" and v is True:
-            state = {}
+            continue
         elif isinstance(v, dict):
             state[k] = recursive_update(value or {}, v)
         elif isinstance(v, list):
@@ -227,3 +244,26 @@ def recursive_update(state, u):
         else:
             state[k] = v
     return state
+
+
+_MISSING_ENV = object()
+
+
+def apply_env_overrides(env_vars):
+    previous = {}
+    for key, value in env_vars.items():
+        if value is None:
+            continue
+        previous[key] = os.environ.get(key, _MISSING_ENV)
+        if value == "" and previous[key] not in (_MISSING_ENV, ""):
+            continue
+        os.environ[key] = str(value)
+    return previous
+
+
+def restore_env_overrides(previous):
+    for key, value in previous.items():
+        if value is _MISSING_ENV:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value

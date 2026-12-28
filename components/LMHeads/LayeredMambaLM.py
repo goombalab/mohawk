@@ -10,7 +10,7 @@ import torch.nn as nn
 from transformers.utils import ModelOutput
 from huggingface_hub import PyTorchModelHubMixin
 # from mamba_ssm.utils.generation import GenerationMixin
-from generation.generation_mixin import GenerationMixin
+from components.generation import GenerationMixin
 
 from components.registry import Registry
 from components._repo_path import ensure_repo_root_on_path
@@ -114,7 +114,7 @@ class LMHeadModel(
         **kwargs,
     ):
         """
-        "position_ids" is just to be compatible with Transformer generation. We don't use it.
+        position_ids overrides the positions inferred from the cache offset.
         num_last_tokens: if > 0, only return the logits for the last n tokens
         """
         if "output_hidden_states" in kwargs:

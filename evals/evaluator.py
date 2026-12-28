@@ -1,12 +1,34 @@
 import os
+import tempfile
+from pathlib import Path
+from contextlib import contextmanager
 import torch
 import pandas
 import numbers
+from utils.weights_utils import DATALOADER_STATE, publish_checkpoint, save_training_state
+from utils.config import checkpoint_dir
 from utils.logging import logger
 from utils.distributed import barrier, is_master
 from importlib import import_module
 from utils.utils import nested_dict_to_table
 import gc
+
+@contextmanager
+def checkpoint_step():
+    """Do not let other ranks continue after a rank-local write failure."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    if torch.distributed.is_initialized():
+        errors = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(errors, repr(error) if error else None)
+        if not error and any(errors):
+            raise RuntimeError(f"Checkpoint failed on a peer: {errors}")
+    if error:
+        raise error
+
 
 class Evaluator:
     def __init__(
@@ -14,7 +36,7 @@ class Evaluator:
             cfg,
             dataloader, 
             student_wrapper, 
-            teacher_wrapper
+            teacher_wrapper,
             ):
 
         self.cfg = cfg
@@ -34,6 +56,15 @@ class Evaluator:
 
         # Initialize bests
         self.bests = [None] * len(self.eval_objects)
+        resume = cfg.get("LoadConfig", {}).get("scheduler")
+        if resume:
+            path = checkpoint_dir(resume.path) / "evaluation.pth"
+            if os.path.isfile(path):
+                scores = torch.load(path, map_location="cpu", weights_only=True)
+                for i, obj in enumerate(self.eval_objects):
+                    key = (i, obj.name)
+                    if key in scores:
+                        self.bests[i] = {"eval_score": scores[key]}
 
         # Initialize variables
         self.step = 0
@@ -44,7 +75,7 @@ class Evaluator:
     def set_step(self, step):
         self.step = step
 
-    def is_my_turn(self, eval_obj, last=False, **kwargs):
+    def is_my_turn(self, eval_obj, last=False, end_only=False, **kwargs):
         """
         Check if it is time to evaluate
         Args:
@@ -61,6 +92,8 @@ class Evaluator:
             and (eval_obj.frequency != torch.inf)
             and (self.step > 0)
         )
+        if end_only:
+            return eval_at_end and not (my_turn or eval_at_start)
         return my_turn or eval_at_start or eval_at_end
 
     def write_metrics(self, results):
@@ -153,56 +186,48 @@ class Evaluator:
         return metrics
 
     def _save_checkpoint(self, eval_obj, results, checkpoint_type="best"):
-        """
-        Save a checkpoint (best or latest).
-        Args:
-            eval_obj: evaluation object
-            results: evaluation results
-            checkpoint_type: "best" or "latest"
-        Returns:
-            saved_dir: directory where checkpoint was saved
-        """
-        # Get the base save directory
-        base_save_dir = self.student_wrapper.config.ManagementConfig.paths.save_dir
-        
-        # Create subdirectory for this checkpoint type
-        if checkpoint_type == "best":
-            save_dir = os.path.join(base_save_dir, f"best_{eval_obj.name}")
-        elif checkpoint_type == "latest":
-            save_dir = os.path.join(base_save_dir, f"latest_{eval_obj.name}")
-        else:
-            raise ValueError(f"Unknown checkpoint_type: {checkpoint_type}")
-        
-        # Temporarily modify save_dir to save to the subdirectory
-        original_save_dir = self.student_wrapper.config.ManagementConfig.paths.save_dir
-        try:
-            self.student_wrapper.config.ManagementConfig.paths.save_dir = save_dir
-            saved_dir = self.student_wrapper.save_weights()
-        finally:
-            self.student_wrapper.config.ManagementConfig.paths.save_dir = original_save_dir
+        name = f"{checkpoint_type}_{eval_obj.name}"
+        target = Path(self.student_wrapper.config.ManagementConfig.paths.save_dir) / name
+        return self.save(target, (f"{name}.txt", results))
 
-        if not is_master:
-            return None
-        if saved_dir is None:
-            saved_dir = save_dir
-        
+    def save(self, target=None, report=None):
+        target = Path(target or self.student_wrapper.config.ManagementConfig.paths.save_dir)
+        with checkpoint_step():
+            if is_master:
+                target.mkdir(parents=True, exist_ok=True)
+                staging = tempfile.TemporaryDirectory(dir=target)
+        directory = self.student_wrapper.broadcast(staging.name if is_master else None)
+        try:
+            with checkpoint_step():
+                self.student_wrapper.write_checkpoint_files(directory)
+                self._save_progress(directory)
+            with checkpoint_step():
+                if is_master:
+                    if report is not None:
+                        name, results = report
+                        (Path(directory) / name).write_text(str(results))
+                    publish_checkpoint(Path(directory), target)
+        finally:
+            if is_master:
+                staging.cleanup()
+        return str(target)
+
+    def _save_progress(self, saved_dir):
+        if is_master:
+            scores = {(i, obj.name): float(self.bests[i]["eval_score"])
+                      for i, obj in enumerate(self.eval_objects) if self.bests[i] is not None}
+            torch.save(scores, os.path.join(saved_dir, "evaluation.pth"))
+        save_training_state(saved_dir, self.student_wrapper)
         # Save dataloader state
         try:
             dataloader_state = self.dataloader.state_dict()
         except NotImplementedError:
             logger.warning(
                 "[SAVE] Dataloader state is not implemented for this loader; "
-                f"skipping dataloader_state_dict.pth for {checkpoint_type}_{eval_obj.name}."
+                f"skipping dataloader_state_dict.pth for {saved_dir}."
             )
         else:
             torch.save(
                 dataloader_state,
-                f"{saved_dir}/dataloader_state_dict.pth"
+                os.path.join(saved_dir, DATALOADER_STATE)
             )
-        
-        # Save txt with results
-        txt_path = f"{saved_dir}/{checkpoint_type}_{eval_obj.name}.txt"
-        with open(txt_path, "w") as f:
-            f.write(str(results))
-        
-        return saved_dir

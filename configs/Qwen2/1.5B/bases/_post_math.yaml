@@ -6,7 +6,7 @@ LOAD:
 - ./configs/management.yaml
 
 DistillConfig:
-  type: supervised
+  type: knowledge_distillation
 
 OptimizerConfig:
   lr: 1.0e-05

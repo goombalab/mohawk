@@ -25,5 +25,4 @@ ManagementConfig:
     HF_TOKEN: ""  # Leave empty to use HF_TOKEN environment variable
     HF_DATASETS_CACHE: ${ManagementConfig.paths.base_dir}/huggingface/datasets
     HF_HUB_CACHE: ${ManagementConfig.paths.base_dir}/huggingface/hub
-    LOGURU_LEVEL: "DEBUG"
     NCCL_DEBUG: "INFO"

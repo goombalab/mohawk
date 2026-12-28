@@ -1,13 +1,50 @@
 import os
 
 import torch
+from utils.config import checkpoint_dir
 from utils.logging import logger
-from utils.wsd_scheduler import get_wsd_scheduler
+from utils.distributed import world_size
+from transformers import get_constant_schedule, get_wsd_schedule
+from math import cos, pi
 
-try:
-    from pl_bolts.optimizers.lr_scheduler import LinearWarmupCosineAnnealingLR
-except ModuleNotFoundError:
-    LinearWarmupCosineAnnealingLR = None
+
+def configure_schedule(train, batch_size, sequence_length):
+    """Derive optimizer steps from global token and batch budgets."""
+    batch = batch_size * world_size
+    if batch <= 0 or train.effective_batch_size <= 0 or train.effective_batch_size % batch:
+        raise ValueError("Effective batch size must be divisible by micro-batch times world size")
+    train.accumulation_steps = train.effective_batch_size // batch
+    tokens_per_step = train.effective_batch_size * sequence_length
+    steps, remainder = divmod(train.n_tokens, tokens_per_step)
+    train.steps = int(steps) + int(bool(remainder and train.get("exact_epochs")))
+    if train.steps < 1:
+        raise ValueError("Token budget smaller than one optimizer step")
+
+
+def phase_end(train, scheduler):
+    """A teacher switch shares one scheduler across two training phases."""
+    return train.steps if train.get("teacher_switch") else scheduler.num_steps
+
+
+def phase_skips(train, scheduler):
+    return getattr(scheduler, "empty_updates", 0) - train.get("previous_empty_updates", 0)
+
+
+def phase_complete(train, scheduler):
+    skipped = phase_skips(train, scheduler) if train.get("exact_epochs") else 0
+    return scheduler.last_epoch + skipped >= phase_end(train, scheduler)
+
+
+def data_metrics(train, scheduler, length):
+    consumed = scheduler.last_epoch + getattr(scheduler, "empty_updates", 0)
+    updates = scheduler.last_epoch + phase_skips(train, scheduler) - (phase_end(train, scheduler) - train.steps)
+    if train.get("exact_epochs"):
+        tokens = min(updates, train.steps) * int(train.n_tokens) // train.steps
+    else:
+        tokens = updates * train.effective_batch_size * length
+    tokens += train.get("previous_tokens", 0)
+    return {"Data/samples_seen": consumed * train.effective_batch_size,
+            "Data/tokens_seen": tokens, "Data/tokens_seen (M)": tokens / 1e6}
 
 
 def setup_scheduler(optimizer, opt_cfg, total_grad_steps):
@@ -44,56 +81,40 @@ def setup_scheduler(optimizer, opt_cfg, total_grad_steps):
         \n - Total Grad Steps: {total_grad_steps}"
     )
     
-    # Initialize scheduler
-    if scheduler_cfg["name"] == "cosine":
-        if LinearWarmupCosineAnnealingLR is None:
-            raise ImportError(
-                "scheduler.name='cosine' requires the optional 'lightning-bolts' "
-                "package that provides pl_bolts. Install it or use scheduler.name='wsd'/'constant'."
+    name = scheduler_cfg.name
+    if name == "constant":
+        scheduler = get_constant_schedule(optimizer)
+    elif name in ("wsd", "wsd_train", "cosine"):
+        if name == "wsd_train":
+            warmup_steps = warmup_steps or 300
+        start = scheduler_cfg.warmup_start_lr
+        minimum = scheduler_cfg.get("min_lr", 0.0)
+        peak = opt_cfg.lr
+        if name == "wsd" and start == minimum:
+            scheduler = get_wsd_schedule(
+                optimizer, num_warmup_steps=warmup_steps, num_training_steps=total_grad_steps,
+                num_decay_steps=decay_steps, decay_type="linear", min_lr_ratio=minimum / peak,
             )
-        scheduler = LinearWarmupCosineAnnealingLR(
-            optimizer,
-            warmup_epochs=warmup_steps,
-            max_epochs=total_grad_steps,
-            warmup_start_lr=scheduler_cfg["warmup_start_lr"],
-            eta_min=scheduler_cfg["min_lr"],
-        )
-    elif scheduler_cfg["name"] == "constant":
-        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda x: 1.0)
-    elif scheduler_cfg["name"] == "wsd":
-        scheduler = get_wsd_scheduler(
-            optimizer,
-            lr=opt_cfg.lr,
-            warmup_start_lr=scheduler_cfg["warmup_start_lr"],
-            warmup_end=warmup_steps,
-            min_lr=scheduler_cfg["min_lr"],
-            standard_end=total_grad_steps - decay_steps,
-            decay_end=total_grad_steps,
-            phase="entire",
-            decay_function="linear",
-        )
-    elif scheduler_cfg["name"] == "wsd_train":
-        if warmup_steps == 0:
-            logger.info(
-                "[SCHEDULER] warmup_epochs is None. Using 300 iterations of total epochs as warmup."
-            )
-            warmup_steps = 300
         else:
-            logger.info(f"[SCHEDULER] Warmup epochs are {warmup_steps} iterations.")
+            # Transformers WSD uses one floor for both warmup and decay.
+            def scale(step):
+                if step < warmup_steps:
+                    end = max(1, warmup_steps - 1) if name == "cosine" else warmup_steps
+                    return (start + (peak - start) * step / end) / peak
+                if name == "wsd_train":
+                    return 1.0
+                if name == "cosine":
+                    progress = min(1, (step - warmup_steps) / (total_grad_steps - warmup_steps))
+                    factor = 0.5 * (1 + cos(pi * progress))
+                elif step < total_grad_steps - decay_steps:
+                    return 1.0
+                else:
+                    factor = max(0, total_grad_steps - step) / max(1, decay_steps)
+                return (minimum + (peak - minimum) * factor) / peak
 
-        scheduler = get_wsd_scheduler(
-            optimizer,
-            lr=opt_cfg.lr,
-            warmup_end=warmup_steps,
-            standard_end=None,
-            decay_end=None,
-            warmup_start_lr=scheduler_cfg["warmup_start_lr"],
-            min_lr=None,
-            phase="train",
-            decay_function="linear",
-        )
+            scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, scale)
     else:
-        raise NotImplementedError(f"Scheduler {scheduler_cfg['name']} not implemented.")
+        raise NotImplementedError(f"Scheduler {name} not implemented.")
 
     # Set more parameters
     scheduler.num_steps = total_grad_steps
@@ -104,7 +125,8 @@ def load_scheduler(load_cfg):
     """
     Load scheduler state from a checkpoint.
     """
-    path = os.path.join(load_cfg.path, "scheduler.pth")
+
+    path = checkpoint_dir(load_cfg.path) / "scheduler.pth"
 
     # Get scheduler state
     if not os.path.exists(path):

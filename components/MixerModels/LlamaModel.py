@@ -1,9 +1,10 @@
 import torch
 import torch.nn as nn
 
-from external_models.modeling_llama import LlamaRMSNorm, LlamaRotaryEmbedding, LlamaConfig
+from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from components._factory import apply_module_factory_kwargs
 from components.registry import Registry
+from components.cores.attention import ROPE_FIELDS
 from components._repo_path import ensure_repo_root_on_path
 
 ensure_repo_root_on_path()
@@ -12,6 +13,8 @@ from utils.config import Config
 
 
 class MixerModel(nn.Module):
+    norm_cls = LlamaRMSNorm
+
     def __init__(
         self: nn.Module,
         input_size: int,
@@ -27,17 +30,17 @@ class MixerModel(nn.Module):
         d_model = self.config.input.d_model
 
         self.embedding = nn.Embedding(input_size, d_model, **factory_kwargs)
-        self.rotary_emb = LlamaRotaryEmbedding(
-            config=LlamaConfig(
-                hidden_size=d_model,
-                **self.config.input,
-            ),
-            device=device,
-        )
+        # Keep backbone overrides for retrieval and legacy hybrid configurations.
+        # The attention layer supplies its actual query geometry and defaults.
+        rope = {key: config.input[key] for key in ("head_dim", *ROPE_FIELDS) if key in config.input}
         self.layers = nn.ModuleList()
         for block_cfg in self.config.Blocks:
             Block = Registry(block_cfg.name)
             n_layers = block_cfg.n_layers
+            options = kwargs
+            attention = block_cfg.get("attn_layer") or block_cfg.get("Layer")
+            if attention and attention.name in ("LlamaAttention", "Qwen2Attention"):
+                options = dict(kwargs, backbone_rope=rope)
             layers = nn.ModuleList(
                 [
                     Block(
@@ -45,17 +48,21 @@ class MixerModel(nn.Module):
                         config=block_cfg,
                         factory_kwargs=factory_kwargs,
                         layer_idx=i,
-                        **kwargs,
+                        **options,
                     )
                     for i in range(len(self.layers), len(self.layers) + n_layers)
                 ]
             )
             self.layers += layers
         assert len(self.layers) == n_layer
+        # Use the same RoPE as standalone layer forwards, including grouped attention.
+        self.rotary_emb = next((module.rotary_emb for module in self.layers.modules()
+                                if getattr(module, "rotary_emb", None) is not None), None)
 
         # Final layer norm
         norm_epsilon = self.config.input.norm_epsilon
-        self.final_layernorm = LlamaRMSNorm(hidden_size=d_model, eps=norm_epsilon)
+        norm = nn.LayerNorm if self.config.input.get("lm_head_prenorm") == "layer" else self.norm_cls
+        self.final_layernorm = norm(d_model, eps=norm_epsilon)
         self.final_layernorm = apply_module_factory_kwargs(
             self.final_layernorm, factory_kwargs
         )
@@ -95,10 +102,11 @@ class MixerModel(nn.Module):
         if position_ids is None:
             batch_size = inputs_embeds.shape[0]
             seq_len = inputs_embeds.shape[1]
-            position_ids = torch.arange(seq_len, device=inputs_embeds.device).unsqueeze(0).expand(batch_size, -1)
+            offset = inference_params.seqlen_offset if inference_params is not None else 0
+            position_ids = torch.arange(offset, offset + seq_len, device=inputs_embeds.device)[None].expand(batch_size, -1)
 
         # Prepare the position embeddings
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        position_embeddings = self.rotary_emb(hidden_states, position_ids) if self.rotary_emb is not None else None
 
         # Initialize outputWs
         outputs = {

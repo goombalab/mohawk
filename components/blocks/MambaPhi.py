@@ -4,7 +4,7 @@ from transformers.models.phi.configuration_phi import PhiConfig
 
 from components._factory import apply_module_factory_kwargs
 from components.registry import Registry
-from external_models.modeling_phi import PhiMLP
+from transformers.models.phi.modeling_phi import PhiMLP
 
 
 class Block(nn.Module):
@@ -75,6 +75,8 @@ class Block(nn.Module):
         # Apply Mixer
         mixer_outputs = self.mixer(
             hidden_states,
+            position_ids=kwargs.get("position_ids"),
+            position_embeddings=kwargs.get("position_embeddings"),
             return_mixer_matrix=return_mixer_matrix,
             inference_params=inference_params,
         )

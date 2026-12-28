@@ -1,0 +1,37 @@
+LOAD:
+- configs/distillation.yaml
+- configs/Phi/1.5B/base/phi_mamba2.yaml
+- configs/data/c4_packed.yaml
+TeacherConfig:
+  dir: microsoft/phi-1_5
+DistillConfig:
+  name: phi-mamba
+OptimizerConfig:
+  scheduler: {min_lr: 0.0, warmup_start_lr: 0.0}
+Stages:
+- DistillConfig:
+    type: matrix_orientation
+    mixer_only: true
+  TeacherConfig: {attn_implementation: eager}
+  TrainConfig:
+    n_tokens: 80000000
+    effective_batch_size: 16
+  OptimizerConfig:
+    lr: 0.0005
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.D"]}
+- DistillConfig:
+    type: hidden_state_alignment
+    mixer_only: true
+  TrainConfig:
+    n_tokens: 160000000
+    effective_batch_size: 16
+  OptimizerConfig:
+    lr: 0.002
+    optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.conv1d.", ".mixer.out_proj.", ".mixer.z_bias", ".mixer.D"]}
+- DistillConfig:
+    type: knowledge_distillation
+  TrainConfig:
+    n_tokens: 2760000000
+    effective_batch_size: 256
+  OptimizerConfig:
+    lr: 0.0002

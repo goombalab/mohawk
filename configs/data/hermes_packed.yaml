@@ -1,0 +1,8 @@
+LOAD: [configs/data/open_hermes_2.5.yaml]
+TrainDataConfig:
+  loaders: [CycleDataLoader, PackingDataLoader, TorchDataLoader]
+  HFDataset: {streaming: true, checkpointable: true}
+  Tokenize: {continuous: true}
+  CycleDataLoader: {}
+  PackingDataLoader: {continuous: true, max_seq_len: 4096}
+  TorchDataLoader: {batch_size: 1, num_workers: 0}

@@ -1,9 +1,15 @@
+from components.cores.attention import CachedAttention, attention_options
+from components._factory import apply_module_factory_kwargs
 import torch
 from torch import nn
-from transformers.models.llama.modeling_llama import LlamaAttention, LlamaConfig, LlamaRotaryEmbedding, DynamicCache
+from transformers.models.llama.modeling_llama import LlamaAttention, LlamaConfig, LlamaRotaryEmbedding
 
 
-class Mixer(nn.Module):
+class Mixer(CachedAttention):
+    config_cls = LlamaConfig
+    attention_cls = LlamaAttention
+    rotary_cls = LlamaRotaryEmbedding
+
     def __init__(
             self: nn.Module,
             layer_idx: int,
@@ -11,10 +17,13 @@ class Mixer(nn.Module):
             device: torch.device,
             dtype: torch.dtype,
             attn_implementation: str = "flash_attention_2",
+            backbone_rope=None,
             **kwargs
             ):
         super().__init__()
-        self.model_cfg = kwargs
+        self.model_cfg = {**kwargs, **(backbone_rope or {})}
+        if self.model_cfg.get("rope_scaling") is not None:
+            self.model_cfg["rope_scaling"] = dict(self.model_cfg["rope_scaling"])
 
         # Select the attention class based on the configuration
         self.model_cfg["hidden_size"] = d_model
@@ -25,11 +34,14 @@ class Mixer(nn.Module):
             or attn_implementation != "flash_attention_2"
         ):
             self.model_cfg["_attn_implementation"] = attn_implementation
-        config = LlamaConfig(**self.model_cfg)
+        self.model_cfg.setdefault("num_key_value_heads", self.model_cfg["num_attention_heads"])
+        self.model_cfg.setdefault("num_hidden_layers", layer_idx + 1)
+        config = self.config_cls(**self.model_cfg)
         self.layer_idx = layer_idx
-        self.self_attn = LlamaAttention(config=config, layer_idx=layer_idx).to(dtype)
-        self._attention_mask = None
-        self.rotary_emb = LlamaRotaryEmbedding(config=config)
+        self.self_attn = apply_module_factory_kwargs(
+            self.attention_cls(config=config, layer_idx=layer_idx), {"device": device, "dtype": dtype}
+        )
+        self.rotary_emb = self.rotary_cls(config=config, device=device)
 
     def forward(
         self,
@@ -42,19 +54,7 @@ class Mixer(nn.Module):
         **kwargs
     ):
 
-        if inference_params is not None:
-            # A slightly hacky way to handle the cache (#layers instances of DynamicCache)
-            if self.layer_idx not in inference_params.key_value_memory_dict:
-                # Initialize the cache for the current layer
-                inference_params.key_value_memory_dict[self.layer_idx] = {}
-            if "past_key_value" not in inference_params.key_value_memory_dict[self.layer_idx]:
-                # Initialize the past key value cache
-                inference_params.key_value_memory_dict[self.layer_idx]['past_key_value'] = DynamicCache()
-            # Retrieve the cache for the current layer
-            past_key_value = inference_params.key_value_memory_dict[self.layer_idx]['past_key_value']
-        else:
-            past_key_value = None
-
+        past_key_value = self.attention_cache(inference_params)
         # Prepare the cache position
         past_seen_tokens = past_key_value.get_seq_length(self.layer_idx) if past_key_value is not None else 0
         cache_position = torch.arange(past_seen_tokens, past_seen_tokens + hidden_states.size(1), device=hidden_states.device)
@@ -63,9 +63,11 @@ class Mixer(nn.Module):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
             
-        # Prepare the attention mask
         if attention_mask is None:
-            attention_mask  = self._update_causal_mask(attention_mask, hidden_states, cache_position)
+            options = attention_options(position_ids.expand(hidden_states.size(0), -1), hidden_states.dtype,
+                                        self.model_cfg["_attn_implementation"], past=past_seen_tokens, causal=True)
+            attention_mask = options.pop("attention_mask", None)
+            kwargs.update(options)
 
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -93,43 +95,4 @@ class Mixer(nn.Module):
             **kwargs,
         )
 
-        # assert past_key_value is None, "Past key value is not supported"
         return {"hidden_states": attn_output, "transfer_matrix": attn_weights}
-
-    def _update_causal_mask(self, attention_mask, input_tensor, cache_position):
-        if self.model_cfg["_attn_implementation"] == "flash_attention_2":
-            if attention_mask is not None and 0.0 in attention_mask:
-                return attention_mask
-            return None
-
-        dtype, device = input_tensor.dtype, input_tensor.device
-        min_dtype = torch.finfo(dtype).min
-        sequence_length = input_tensor.shape[1]
-        if hasattr(self.self_attn, "past_key_value"):  # static cache
-            target_length = self.config.max_position_embeddings
-        else:  # dynamic cache
-            target_length = (
-                attention_mask.shape[-1]
-                if isinstance(attention_mask, torch.Tensor)
-                else cache_position[-1] + 1
-            )
-
-        causal_mask = torch.full(
-            (sequence_length, target_length),
-            fill_value=min_dtype,
-            dtype=dtype,
-            device=device,
-        )
-        if sequence_length != 1:
-            causal_mask = torch.triu(causal_mask, diagonal=1)
-        causal_mask *= torch.arange(
-            target_length, device=device
-        ) > cache_position.reshape(-1, 1)
-        causal_mask = causal_mask[None, None, :, :].expand(
-            input_tensor.shape[0], 1, -1, -1
-        )
-
-        return causal_mask
-
-    def allocate_inference_cache(self, *args, **kwargs):
-        return DynamicCache()

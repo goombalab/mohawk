@@ -6,6 +6,8 @@ import torch.nn.functional as F
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
+from components.cores.attention import teacher_options
+from .knowledge_distillation import response_inputs
 
 
 def get_logprobs(
@@ -14,6 +16,9 @@ def get_logprobs(
     response_ids: torch.Tensor,
     position_ids: torch.Tensor = None,
     vocab_size: int = None,
+    reference: bool = False,
+    prompt_mask=None,
+    response_mask=None,
 ) -> torch.Tensor:
     """
     Compute log probabilities of response_ids given input_ids.
@@ -28,50 +33,15 @@ def get_logprobs(
     Returns:
         Log probabilities per sample [batch_size]
     """
-    # Concatenate prompt and response
-    total_ids = torch.cat([input_ids, response_ids], dim=1)
-    
-    # Get logits from model
-    if hasattr(model_wrapper.module, 'forward_fn'):
-        model_wrapper.module.forward_fn = "_forward"
-    
-    outputs = model_wrapper(
-        input_ids=total_ids,
-        position_ids=position_ids,
-        return_hidden_states=False,
-        return_mixer_matrix=False,
-        use_cache=False,
+    total_ids, positions, indices, valid = response_inputs(
+        input_ids, response_ids, position_ids, prompt_mask, response_mask
     )
-    
-    logits = outputs.logits  # [batch_size, seq_len, vocab_size]
-    
-    # Extract logits for response tokens only
-    # Shift by 1 for next-token prediction: logits[i] predicts token[i+1]
-    prompt_len = input_ids.size(1)
-    response_len = response_ids.size(1)
-    
-    # Get logits for response tokens: logits[prompt_len-1] predicts response[0]
-    response_logits = logits[:, prompt_len-1:prompt_len-1+response_len, :]  # [batch_size, response_len, vocab_size]
-    
-    # Compute log probabilities
-    log_probs = F.log_softmax(response_logits, dim=-1)  # [batch_size, response_len, vocab_size]
-    
-    # Gather log probabilities for actual response tokens
-    response_ids_flat = response_ids.view(-1)  # [batch_size * response_len]
-    log_probs_flat = log_probs.reshape(-1, vocab_size)  # [batch_size * response_len, vocab_size]
-    
-    # Get log prob for each token in response
-    token_logprobs = log_probs_flat.gather(1, response_ids_flat.unsqueeze(1)).squeeze(1)
-    token_logprobs = token_logprobs.view(response_ids.shape)  # [batch_size, response_len]
-    
-    # Mask out padding tokens (assuming pad_token_id is 0 or a specific value)
-    # For now, we'll sum all tokens - in practice, you may want to add explicit masking
-    # if your tokenizer uses a specific pad_token_id
-    
-    # Sum log probabilities (product in log space) per sequence
-    logprobs = token_logprobs.sum(dim=1)  # [batch_size]
-    
-    return logprobs
+    if hasattr(model_wrapper.module, "forward_fn"):
+        model_wrapper.module.forward_fn = "_forward"
+    options = teacher_options(model_wrapper, positions) if reference else dict(position_ids=positions)
+    logits = model_wrapper(input_ids=total_ids, use_cache=False, **options).logits[indices]
+    log_probs = -F.cross_entropy(logits.float(), response_ids[valid], reduction="none")
+    return log_probs.new_zeros(len(input_ids)).index_add(0, indices[0], log_probs)
 
 
 def distill_step(
@@ -151,33 +121,22 @@ def distill_step(
     
     vocab_size = cfg.ComponentsConfig.input.vocab_size
     
-    # Get log probabilities from student model
-    student_chosen_logp = get_logprobs(
-        student_wrapper, input_ids, chosen_ids, position_ids, vocab_size
-    )
-    student_rejected_logp = get_logprobs(
-        student_wrapper, input_ids, rejected_ids, position_ids, vocab_size
-    )
-    
-    # Get log probabilities from reference model (teacher, frozen)
+    def preference(wrapper, reference=False):
+        def score(ids, key):
+            return get_logprobs(wrapper, input_ids, ids, position_ids, vocab_size, reference,
+                                batch.get("attention_mask"), batch.get(key.removesuffix("_ids") + "_mask"))
+        return score(chosen_ids, chosen_key) - score(rejected_ids, rejected_key)
+
+    student_margin = preference(student_wrapper)
     with torch.no_grad():
-        ref_chosen_logp = get_logprobs(
-            teacher_wrapper, input_ids, chosen_ids, position_ids, vocab_size
-        )
-        ref_rejected_logp = get_logprobs(
-            teacher_wrapper, input_ids, rejected_ids, position_ids, vocab_size
-        )
-    
-    # Compute DPO loss
-    # log(π_student(y_w|x) / π_student(y_l|x)) - log(π_ref(y_w|x) / π_ref(y_l|x))
-    log_ratio = (student_chosen_logp - student_rejected_logp) - \
-                (ref_chosen_logp - ref_rejected_logp)
-    
+        reference_margin = preference(teacher_wrapper, reference=True)
+
+    log_ratio = student_margin - reference_margin
     # DPO loss: -log(sigma(beta * log_ratio))
     # This encourages log_ratio > 0 (student prefers chosen over rejected)
     loss = -F.logsigmoid(beta * log_ratio).mean()
     
     # Backward pass
-    student_wrapper.backward(loss)
+    student_wrapper.backward(loss / cfg.TrainConfig.get("accumulation_steps", 1))
     
     return [loss.item()]

@@ -1,0 +1,58 @@
+ComponentsConfig:
+  name: LayeredMambaLM
+  input:
+    vocab_size: 151936
+    tie_embeddings: true
+    pad_vocab_size_multiple: 8
+    lm_head_bias: false
+  MixerModel:
+    name: Qwen2Model
+    input:
+      d_model: 1536
+      n_layer: 28
+      lm_head_prenorm: rms
+      norm_epsilon: 1.0e-06
+      max_position_embeddings: 32768
+      rope_theta: 1000000
+      head_dim: 128
+      num_attention_heads: 12
+    Blocks:
+    - name: DoubleMixerBlock
+      n_layers: 1
+      input:
+        resid_dropout: 0.0
+        mlp_intermediate_size: 8960
+        mlp_act_fn: silu
+        norm_epsilon: 1.0e-06
+      ssm_layer:
+        name: DiscreteMamba2
+        input:
+          use_ref_impl: false
+          d_state: 128
+          headdim: 128
+          n_qk_heads: 12
+          n_v_heads: 12
+          expand: 1
+          chunk_size: 128
+          activation: identity
+          bias: false
+          norm_cls: none
+          initializer:
+            a_log: default
+            x: default
+            B: default
+            C: default
+            D: default
+            z: identity
+            out: default
+            convolution: identity
+      attn_layer:
+        name: Qwen2Attention
+        input:
+          num_attention_heads: 0
+          num_key_value_heads: 0
+          attention_bias: true
+          head_dim: 128
+          _attn_implementation: eager
+          rope_theta: 1000000
+          max_position_embeddings: 32768

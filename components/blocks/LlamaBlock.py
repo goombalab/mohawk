@@ -7,6 +7,10 @@ from components.registry import Registry
 
 
 class Block(nn.Module):
+    config_cls = LlamaConfig
+    norm_cls = LlamaRMSNorm
+    mlp_cls = LlamaMLP
+
     def __init__(self, d_model, config, factory_kwargs, layer_idx, **kwargs):
         """
         Simple block wrapping a mixer class with LayerNorm/RMSNorm and residual connection"
@@ -37,10 +41,10 @@ class Block(nn.Module):
 
         # Other components
         norm_epsilon = self.config.input.norm_epsilon
-        self.input_layernorm = LlamaRMSNorm(hidden_size=self.d_model, eps=norm_epsilon)
-        self.post_attention_layernorm = LlamaRMSNorm(hidden_size=self.d_model, eps=norm_epsilon)
-        self.mlp = LlamaMLP(
-            LlamaConfig(
+        self.input_layernorm = self.norm_cls(hidden_size=self.d_model, eps=norm_epsilon)
+        self.post_attention_layernorm = self.norm_cls(hidden_size=self.d_model, eps=norm_epsilon)
+        self.mlp = self.mlp_cls(
+            self.config_cls(
                 hidden_size=self.d_model,
                 intermediate_size=config.input.mlp_intermediate_size,
                 hidden_act=config.input.mlp_act_fn,

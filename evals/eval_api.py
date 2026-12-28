@@ -31,8 +31,15 @@ class EvalAPI:
         """
         raise NotImplementedError
 
-    def __call__(self, *args, **kwargs):
-        """
-        Execute evaluation.
-        """
+    @torch.no_grad()
+    def __call__(self, wrapper_model, *args, **kwargs):
+        model = wrapper_model.model
+        training = model.training
+        model.eval()
+        try:
+            return self._evaluate(wrapper_model, *args, **kwargs)
+        finally:
+            model.train(training)
+
+    def _evaluate(self, wrapper_model, *args, **kwargs):
         raise NotImplementedError

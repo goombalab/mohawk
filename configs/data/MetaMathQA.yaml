@@ -1,7 +1,1 @@
-TrainDataConfig:
-  loaders: [HFDataset, Tokenize]
-  HFDataset:
-    path: meta-math/MetaMathQA
-  Tokenize:
-    tokenizer: ${TeacherConfig.dir}
-    collate_type: instruction
+LOAD: [configs/data/meta_math_qa.yaml]

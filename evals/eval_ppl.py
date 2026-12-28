@@ -65,14 +65,15 @@ if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
 
 import torch
 import torch.distributed as dist
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dataloaders import setup_dataloader
+from distill.distill_steps.knowledge_distillation import assistant_targets, append_boundary_target
+from components.cores.attention import teacher_options
 from evals.eval_api import EvalAPI
 from utils.distributed import barrier, get_device, world_size
 from utils.logging import logger
 from utils.config import Config
-from utils.build_model import import_model_registration_modules
+from utils.build_model import build_n_load_model, import_model_registration_modules, model_backend, resolve_mohawk_checkpoint
 
 class evaluator(EvalAPI):
     def __init__(self, cfg, DataConfig, n_batches, eval_type = "all_tokens", *args, **kwargs):
@@ -88,24 +89,15 @@ class evaluator(EvalAPI):
     def is_better(self, current_best, new):
         return new["eval_score"] < current_best["eval_score"]
 
-    @torch.no_grad()
-    def __call__(self, wrapper_model, *args, **kwargs):
+    def _evaluate(self, wrapper_model, *args, **kwargs):
         # Clear cache
         torch.cuda.empty_cache()
         gc.collect()
 
-        # Prepare model
-        train_state = wrapper_model.model.training
-        wrapper_model.model.eval()
-
-        # We evaluate LLM using generated data and ground truth data
-        loss_fn = torch.nn.CrossEntropyLoss(
-            reduction="none", ignore_index=self.pad_token_id
-        )
         total_correct = 0
         total_loss = 0
         num_tokens_seen = 0
-        device = get_device()
+        device = getattr(wrapper_model, "device", get_device())
 
         logger.info(f"[EVAL] Evaluating perplexity for {self.n_batches} batches")
         logger.info(f"[EVAL] Using:\n {self.dataloader}")
@@ -119,46 +111,35 @@ class evaluator(EvalAPI):
             # Forward pass with model
             model_outputs = wrapper_model(input_ids=input_ids, position_ids=position_ids)
 
-            # Get logits
-            if self.eval_type == "all_tokens":
-                vocab_size = model_outputs.logits.shape[-1]
-                logits = model_outputs.logits[:, :-1, :].contiguous().view(-1, vocab_size) # chop off the last token because we don't have a label for it
-                labels = input_ids[..., 1:].contiguous().view(-1)
-            elif self.eval_type == "last_token":
-                last_token_idx = (input_ids[...,1:] == self.eos_token_id).to(torch.int).argmax(dim=1) - 1
-                logits = model_outputs.logits[:, :-1, :].gather(
-                    1, last_token_idx.view(-1,1,1).expand(-1,1,model_outputs.logits.size(-1))
-                ).squeeze(1)
-                labels = input_ids[...,1:].gather(1, last_token_idx.unsqueeze(1)).squeeze(1)
+            labels = input_ids[:, 1:]
+            if "assistant_masks" in batch:
+                valid = assistant_targets(batch)
+                if "next_assistant_token" in batch:
+                    labels = append_boundary_target(labels, batch["next_assistant_token"], batch)
+            elif "attention_mask" in batch:
+                valid = batch["attention_mask"][:, 1:].bool()
             else:
+                valid = labels.ne(self.pad_token_id)
+            if position_ids is not None and "assistant_masks" not in batch:
+                valid = valid & (position_ids[:, 1:] != 0)
+            if self.eval_type == "last_token":
+                indices = torch.arange(labels.size(1), device=device)
+                # For plain text, score the last eligible token before EOS
+                # or the last real target when a chunk ends without EOS.
+                eligible = valid
+                if "assistant_masks" not in batch and self.eos_token_id is not None:
+                    eligible = valid & ((valid & labels.eq(self.eos_token_id)).cumsum(1) == 0)
+                last = torch.where(eligible, indices, -1).amax(dim=1)
+                valid = valid & (indices == last[:, None])
+            elif self.eval_type != "all_tokens":
                 raise ValueError(f"Unknown eval_type: {self.eval_type}")
-            
 
-            model_outputs = None
-
-
-            # Setup outputs
-            outputs = {}
-            non_pad_mask = labels != self.pad_token_id
-            actual_num_tokens = non_pad_mask.sum()
-
-            # Perplexity
-            loss = loss_fn(logits, labels).sum()
-            outputs["ppl"] = torch.exp(loss / actual_num_tokens).item()
-            outputs["loss"] = loss
-
-            # Accuracy
-            preds = torch.argmax(logits, dim=-1)
-            correct = (preds == labels)[non_pad_mask].sum()
-            outputs["accuracy"] = (correct / actual_num_tokens).item()
-
-            # accumulate
-            total_loss += outputs["loss"].item()
-            total_correct += correct.item()
-            num_tokens_seen += actual_num_tokens.item()
-
-            # Release memory
-            logits = labels = None
+            logits = model_outputs.logits[:, :labels.size(1)][valid]
+            labels = labels[valid]
+            total_loss += torch.nn.functional.cross_entropy(logits.float(), labels, reduction="sum").item()
+            total_correct += (logits.argmax(-1) == labels).sum().item()
+            num_tokens_seen += labels.numel()
+            del model_outputs, logits
 
         barrier()
         # Convert to tensors
@@ -172,14 +153,15 @@ class evaluator(EvalAPI):
             dist.all_reduce(total_correct, op=dist.ReduceOp.SUM)
             dist.all_reduce(num_tokens_seen, op=dist.ReduceOp.SUM)
 
+        if not num_tokens_seen.item():
+            raise ValueError("No eligible next-token targets in evaluation data")
+
         # Average
         total_loss = total_loss / num_tokens_seen
         total_correct = total_correct / num_tokens_seen
         avg_accuracy = total_correct.item()
         avg_perplexity = torch.exp(total_loss).item()
 
-        # Back to Normal
-        wrapper_model.model.train(train_state)
 
         # Clear cache
         torch.cuda.empty_cache()
@@ -198,7 +180,7 @@ class HfEvalWrapper:
         self.model = model
 
     def __call__(self, input_ids, position_ids=None, **kwargs):
-        return self.model(input_ids=input_ids, position_ids=position_ids)
+        return self.model(input_ids=input_ids, use_cache=False, **teacher_options(self.model, position_ids))
 
 
 def _first_parameter_dtype(model):
@@ -224,61 +206,24 @@ def _build_json_text_data_config(data_dir, tokenizer, max_seq_len, batch_size, l
     )
 
 
-def _is_mohawk_checkpoint(model_dir):
-    config_path = Path(model_dir) / "config.json"
-    if not config_path.exists():
-        return False
-    try:
-        cfg = Config.from_json(str(config_path))
-    except Exception:
-        return False
-    return hasattr(cfg, "ComponentsConfig")
-
-
-def _select_backend(args):
-    if args.backend == "mohawk":
-        return "mohawk"
-    if args.backend == "hf":
-        return "hf"
-    return "mohawk" if _is_mohawk_checkpoint(args.model) else "hf"
-
-
-def _get_nested_value(obj, *keys):
-    for key in keys:
-        if not hasattr(obj, key):
-            return None
-        obj = getattr(obj, key)
-    return obj
-
-
-def _tokenizer_source_from_mohawk_config(cfg):
-    for keys in [
-        ("TrainConfig", "tokenizer"),
-        ("TrainDataConfig", "Tokenize", "tokenizer"),
-        ("TeacherConfig", "tokenizer"),
-    ]:
-        tokenizer_source = _get_nested_value(cfg, *keys)
-        if tokenizer_source:
-            return tokenizer_source
-    raise ValueError("Mohawk checkpoint config does not define a tokenizer.")
-
-
 def run_hf_ppl_smoke(args):
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.model,
-        local_files_only=args.local_files_only,
-    )
-    if tokenizer.pad_token is None and tokenizer.eos_token is not None:
-        tokenizer.pad_token = tokenizer.eos_token
-
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        local_files_only=args.local_files_only,
-        torch_dtype=torch.float32,
-    ).to(device)
+    model = build_n_load_model(args.model, device=device, local_files_only=args.local_files_only,
+                               attn_implementation=None).model
     wrapper = HfEvalWrapper(model)
+    wrapper.device = device
 
+    return _run_ppl(args, wrapper, SimpleNamespace())
+
+
+def run_mohawk_ppl_smoke(args):
+    from utils.init_model import load_inference_wrapper
+
+    wrapper = load_inference_wrapper(args.model, args.device or get_device())
+    return _run_ppl(args, wrapper, wrapper.config)
+
+
+def _run_ppl(args, wrapper, cfg):
     with tempfile.TemporaryDirectory() as tmp:
         data_path = f"{tmp}/data.json"
         with open(data_path, "w", encoding="utf-8") as handle:
@@ -289,47 +234,6 @@ def run_hf_ppl_smoke(args):
             max_seq_len=args.max_seq_len,
             batch_size=args.batch_size,
             local_files_only=args.local_files_only,
-        )
-        ppl_evaluator = evaluator(
-            cfg=SimpleNamespace(),
-            DataConfig=data_cfg,
-            n_batches=args.n_batches,
-        )
-        result = ppl_evaluator(wrapper)
-
-    result["model_dtype"] = _first_parameter_dtype(model)
-    print(json.dumps(result, sort_keys=True))
-    return result
-
-
-def run_mohawk_ppl_smoke(args):
-    from utils.init_model import lazy_init
-
-    checkpoint_dir = Path(args.model)
-    cfg = Config.from_json(str(checkpoint_dir / "config.json"))
-    tokenizer_source = _tokenizer_source_from_mohawk_config(cfg)
-    local_files_only = args.local_files_only or bool(
-        _get_nested_value(cfg, "TrainDataConfig", "Tokenize", "local_files_only")
-    )
-
-    wrapper = lazy_init(
-        cfg=cfg,
-        details_cfg=cfg.TrainConfig,
-        load_cfg=Config.from_dict({"model": [{"path": str(checkpoint_dir)}]}),
-        mode="inference",
-        components_cfg=cfg.ComponentsConfig,
-    )
-
-    with tempfile.TemporaryDirectory() as tmp:
-        data_path = f"{tmp}/data.json"
-        with open(data_path, "w", encoding="utf-8") as handle:
-            json.dump([{"text": args.text}], handle)
-        data_cfg = _build_json_text_data_config(
-            data_dir=tmp,
-            tokenizer=tokenizer_source,
-            max_seq_len=args.max_seq_len,
-            batch_size=args.batch_size,
-            local_files_only=local_files_only,
         )
         ppl_evaluator = evaluator(
             cfg=cfg,
@@ -346,7 +250,8 @@ def run_mohawk_ppl_smoke(args):
 if __name__ == "__main__":
     args = build_arg_parser().parse_args()
     import_model_registration_modules(args.model_registration_module)
-    if _select_backend(args) == "mohawk":
+    args.model = resolve_mohawk_checkpoint(args.model, local_files_only=args.local_files_only)
+    if model_backend(args.model, args.backend) == "mohawk":
         run_mohawk_ppl_smoke(args)
     else:
         run_hf_ppl_smoke(args)

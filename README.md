@@ -52,7 +52,6 @@ Run from the repository root. Each pipeline initializes the student from the bas
 |---|---:|---:|---:|
 | `Phi/1.5B/pure/pipeline.yaml` | 80M | 160M | 2.76B |
 | `Phi/1.5B/hybrid/pipeline.yaml` (paper) | 80M | 160M | 4.76B |
-| `Phi/1.5B/hybrid/released.yaml` (checkpoint layout) | 80M | 160M | 4.76B |
 | `Llama/1B/pure/pipeline.yaml` | 300M | 2.7B | 5B |
 | `Llama/3B/pure/pipeline.yaml` | 500M | 4B | 5.5B |
 | `Llama/8B/pure/pipeline.yaml` | 500M | 5B | 6.5B |
@@ -167,6 +166,22 @@ Useful starting points:
 
 - `configs/Llama/1B/hybrid/mohawk_8.yaml`
 - `configs/Llama/8B/bases/_knowledge_distillation.yaml`
+
+## Load Phi-Mamba and Hybrid-Phi-Mamba
+
+Use a migrated checkpoint directory containing a Mohawk `config.json` and `model.safetensors`. The original numbered-block configs on the Hub require migration first. Both checkpoints use the `microsoft/phi-1_5` tokenizer. The hybrid checkpoint retains its released attention layout.
+
+```python
+from utils.build_model import build_n_load_model, get_tokenizer
+
+source = "checkpoints/migrated/goombalab/Phi-Mamba"  # or Hybrid-Phi-Mamba
+model = build_n_load_model(source, device="cpu").model.eval()
+tokenizer = get_tokenizer(source)
+```
+
+## Load Cartesia Llamba
+
+Use `build_n_load_model("cartesia-ai/Llamba-1B").model.eval()` with `Llamba-1B`, `Llamba-3B`, `Llamba-8B`, or `Llamba-8B-untied`. A local snapshot directory also works. Mohawk reads the checkpoint's embedding-tying flag and loads the original SafeTensors or PyTorch weights directly. The model weights are public. `get_tokenizer` uses the corresponding Meta Llama tokenizer, which requires separate access or a cached copy.
 
 ## Evaluation and Analysis
 

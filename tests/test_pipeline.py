@@ -459,12 +459,128 @@ def test_meta_teacher_materialization_preserves_tied_embeddings():
     assert all(p.device.type == "cpu" for p in model.parameters())
 
 
-def test_released_phi_layout():
-    cfg = load_config("configs/Phi/1.5B/hybrid/released.yaml")
-    with torch.device("meta"):
-        model = build_local_model(cfg.ComponentsConfig, device="meta", dtype=torch.float32,
-                                  attn_implementation="eager")
-    assert [i + 1 for i, b in enumerate(model.backbone.layers) if hasattr(b.mixer, "self_attn")] == [5, 11, 17, 23]
+@pytest.fixture(params=["Phi-Mamba", "Hybrid-Phi-Mamba"])
+def phi_release(tmp_path, request):
+    hybrid = request.param == "Hybrid-Phi-Mamba"
+    recipe = "hybrid/components.yaml" if hybrid else "base/phi_mamba2.yaml"
+    cfg = load_config(f"configs/Phi/1.5B/{recipe}").to_dict()
+    components = cfg["ComponentsConfig"]
+    components["input"]["vocab_size"] = 64
+    mixer = components["MixerModel"]
+    mixer["input"]["d_model"] = 32
+    blocks = mixer["Blocks"]
+    if hybrid:
+        # The release moves the paper's second attention layer from 12 to 11.
+        blocks[2]["n_layers"] = blocks[4]["n_layers"] = 5
+    for block in blocks:
+        layer = block["Layer"]
+        if layer["name"] == "DiscreteMamba2":
+            layer["input"].update(d_state=8, chunk_size=8, n_qk_heads=4, n_v_heads=4)
+        else:
+            layer["input"]["num_attention_heads"] = 4
+    cfg["TrainConfig"] = dict(model_dtype="float32", tokenizer="microsoft/phi-1_5")
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    return tmp_path, f"goombalab/{request.param}"
+
+
+def test_released_phi_layout(phi_release):
+    from utils.build_model import build_model
+
+    directory, release = phi_release
+
+    def attention_layers():
+        model = build_model(dir=str(directory), device="meta", model_dtype="float32", attn_implementation="eager")
+        assert len(model.backbone.layers) == 24
+        return [i + 1 for i, b in enumerate(model.backbone.layers) if hasattr(b.mixer, "self_attn")]
+
+    if release == "goombalab/Phi-Mamba":
+        assert attention_layers() == []
+        return
+
+    assert attention_layers() == [5, 11, 17, 23]
+    path = directory / "config.json"
+    cfg = json.loads(path.read_text())
+    blocks = cfg["ComponentsConfig"]["MixerModel"]["Blocks"]
+    blocks[0]["n_layers"], blocks[2]["n_layers"] = 3, 6
+    path.write_text(json.dumps(cfg))
+    assert attention_layers() == [4, 11, 17, 23]
+
+
+def test_released_phi_weights(phi_release, monkeypatch, offline):
+    from safetensors.torch import save_file
+    from utils.build_model import build_model, get_tokenizer
+
+    directory, release = phi_release
+
+    def snapshot(repo_id, **kwargs):
+        assert repo_id == release and kwargs["local_files_only"]
+        return str(directory)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot)
+    source = build_model(dir=str(directory), device="cpu", model_dtype="float32", attn_implementation="eager")
+    weights = source.state_dict()
+    assert "backbone.layers.6.mixer.z_bias" in weights and "lm_head.bias" in weights
+    path = directory / "model.safetensors"
+    save_file(weights, path)
+    ids = torch.arange(6)[None]
+    with torch.no_grad():
+        expected = source.eval()(input_ids=ids).logits
+        for name in (str(directory), release):
+            model = build_n_load_model(name, local_files_only=True).model.eval()
+            torch.testing.assert_close(model.state_dict(), weights, rtol=0, atol=0)
+            torch.testing.assert_close(model(input_ids=ids).logits, expected)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda name, **kwargs: name)
+    assert get_tokenizer(release) == "microsoft/phi-1_5"
+    del weights["lm_head.bias"]
+    path.unlink()  # The loaded model can still map the original file.
+    save_file(weights, path)
+    with pytest.raises(AssertionError, match="lm_head.bias"):
+        build_n_load_model(str(directory))
+
+
+@pytest.mark.parametrize("release,tied", [("1B", True), ("3B", True), ("8B", True), ("8B-untied", False)])
+def test_cartesia_llamba_release(release, tied, tmp_path, monkeypatch, offline):
+    from safetensors.torch import save_file
+    from utils.build_model import get_tokenizer
+
+    repo = f"cartesia-ai/Llamba-{release}"
+    cfg = dict(model_type="llamba", vocab_size=64, tie_embeddings=tied, pad_vocab_size_multiple=8,
+               lm_head_bias=False, d_model=32, n_layer=2, resid_dropout=0.0, norm_epsilon=1e-5,
+               mlp_cfg=dict(intermediate_size=64, bias=False, act_fn="silu"),
+               ssm_cfg=dict(d_state=8, n_v_heads=4, n_qk_heads=4, expand=1, chunk_size=8,
+                            activation="identity", bias=False))
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    # Use the native recipe as an independent reference for the flat release config.
+    native = load_config("configs/Llama/1B/bases/llama_mamba2.yaml").ComponentsConfig
+    native.input.vocab_size, native.input.tie_embeddings = 64, tied
+    mixer = native.MixerModel
+    mixer.input.d_model = 32
+    block = mixer.Blocks[0]
+    mixer.input.n_layer = block.n_layers = 2
+    block.input.mlp_intermediate_size = 64
+    for key, value in cfg["ssm_cfg"].items():
+        block.Layer.input[key] = value
+    source = build_local_model(native, device="cpu", dtype=torch.float32).eval()
+    if tied:
+        save_file(source.state_dict(), tmp_path / "model.safetensors")
+    else:
+        torch.save(source.state_dict(), tmp_path / "pytorch_model.bin")
+
+    def snapshot(repo_id, **kwargs):
+        assert repo_id == repo and kwargs["local_files_only"]
+        return str(tmp_path)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda name, **kwargs: name)
+    tokenizer = "Llama-3.1-8B" if release.startswith("8B") else f"Llama-3.2-{release}"
+    assert get_tokenizer(repo) == f"meta-llama/{tokenizer}"
+    ids = torch.arange(6)[None]
+    with torch.no_grad():
+        for path in (repo, str(tmp_path)):
+            model = build_n_load_model(path, local_files_only=True).model.eval()
+            assert ("lm_head.weight" in model.state_dict()) == (not tied)
+            torch.testing.assert_close(model.state_dict(), source.state_dict(), atol=0, rtol=0)
+            torch.testing.assert_close(model(input_ids=ids).logits, source(input_ids=ids).logits)
 
 
 def test_transfer_cli_reuses_student_initialization(tmp_path, monkeypatch, offline):

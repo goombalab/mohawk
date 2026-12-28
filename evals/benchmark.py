@@ -70,7 +70,7 @@ from lm_eval import simple_evaluate
 # Other
 from utils.logging import init_logging, logger, wandb
 from utils.config import Config
-from utils.build_model import get_tokenizer, import_model_registration_modules
+from utils.build_model import get_tokenizer, import_model_registration_modules, resolve_mohawk_checkpoint
 from utils.init_model import lazy_init
 from utils.utils import catch_huggingface_http_errors
 
@@ -557,6 +557,7 @@ if __name__ == "__main__":
     args = build_arg_parser().parse_args()
     import_model_registration_modules(args.model_registration_module)
 
+    args.dir = resolve_mohawk_checkpoint(args.dir, local_files_only=args.local_files_only)
     backend = _select_backend_or_exit(args)
 
     if backend == "hf":

@@ -1,5 +1,4 @@
 # Paper layers 5, 12, 17, 23 (one-based).
-PhiLayout: {after_first: 6, after_second: 4}
 ComponentsConfig:
   name: LayeredMambaLM
   input: {vocab_size: 51200, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: true}
@@ -23,9 +22,9 @@ ComponentsConfig:
       n_layers: 1
       input: {resid_dropout: 0.0}
       Layer: {name: PhiAttention, input: {num_attention_heads: 32}}
-    - {<<: *ssm, n_layers: "${PhiLayout.after_first}"}
+    - {<<: *ssm, n_layers: 6}
     - *attention
-    - {<<: *ssm, n_layers: "${PhiLayout.after_second}"}
+    - *ssm
     - *attention
     - {<<: *ssm, n_layers: 5}
     - *attention

@@ -88,7 +88,10 @@ def get_model_config(path):
 
 
 def get_model_weights(path, model_dtype=torch.float32):
+    from utils.build_model import resolve_mohawk_checkpoint
+
     assert path is not None, "Path is None."
+    path = resolve_mohawk_checkpoint(path)
     is_hf_model = is_valid_hf_model_name(path)
 
     # Get model weights
@@ -100,7 +103,7 @@ def get_model_weights(path, model_dtype=torch.float32):
     elif os.path.exists(os.path.join(path, "pytorch_model.bin")):
         logger.warning(f"Binary model weights found at {path}, consider using SafeTensors.")
         model_weights = torch.load(
-            f=os.path.join(path, "pytorch_model.bin"), 
+            f=os.path.join(path, "pytorch_model.bin"), weights_only=True,
             map_location="cpu"
         )
     elif is_hf_model:

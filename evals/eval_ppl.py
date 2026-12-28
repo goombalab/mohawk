@@ -74,7 +74,7 @@ from evals.eval_api import EvalAPI
 from utils.distributed import barrier, get_device, world_size
 from utils.logging import logger
 from utils.config import Config
-from utils.build_model import import_model_registration_modules
+from utils.build_model import import_model_registration_modules, load_checkpoint_config, resolve_mohawk_checkpoint
 
 class evaluator(EvalAPI):
     def __init__(self, cfg, DataConfig, n_batches, eval_type = "all_tokens", *args, **kwargs):
@@ -216,7 +216,7 @@ def _is_mohawk_checkpoint(model_dir):
     if not config_path.exists():
         return False
     try:
-        cfg = Config.from_json(str(config_path))
+        cfg = load_checkpoint_config(model_dir)
     except Exception:
         return False
     return hasattr(cfg, "ComponentsConfig")
@@ -266,7 +266,7 @@ def run_mohawk_ppl_smoke(args):
     from utils.init_model import lazy_init
 
     checkpoint_dir = Path(args.model)
-    cfg = Config.from_json(str(checkpoint_dir / "config.json"))
+    cfg = load_checkpoint_config(checkpoint_dir)
     wrapper = lazy_init(
         cfg=cfg,
         details_cfg=cfg.TrainConfig,
@@ -301,6 +301,7 @@ def run_mohawk_ppl_smoke(args):
 if __name__ == "__main__":
     args = build_arg_parser().parse_args()
     import_model_registration_modules(args.model_registration_module)
+    args.model = resolve_mohawk_checkpoint(args.model, local_files_only=args.local_files_only)
     if _select_backend(args) == "mohawk":
         run_mohawk_ppl_smoke(args)
     else:

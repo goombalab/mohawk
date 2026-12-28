@@ -8,7 +8,7 @@ DistillConfig:
   name: llamba-3b
 Stages:
 - DistillConfig:
-    type: matrices
+    type: matrix_orientation
     mixer_only: true
     head_mapping: append_group_mean
   TeacherConfig: {attn_implementation: eager}
@@ -19,7 +19,7 @@ Stages:
     lr: 0.0001
     optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.D"]}
 - DistillConfig:
-    type: hstates
+    type: hidden_state_alignment
     mixer_only: true
   TrainConfig:
     n_tokens: 4000000000
@@ -28,7 +28,7 @@ Stages:
     lr: 0.0001
     optimize_weights: {white_list: [".mixer.in_proj.", ".mixer.conv1d.", ".mixer.out_proj.", ".mixer.z_bias", ".mixer.D"]}
 - DistillConfig:
-    type: supervised
+    type: knowledge_distillation
   TrainConfig:
     n_tokens: 4700000000
     effective_batch_size: 128
@@ -36,7 +36,7 @@ Stages:
   OptimizerConfig:
     lr: 5.0e-05
 - DistillConfig:
-    type: supervised
+    type: knowledge_distillation
   TeacherConfig: {dir: meta-llama/Llama-3.1-70B-Instruct}
   TrainDataConfig: !load_yaml {path: configs/data/hermes_packed.yaml, section: TrainDataConfig, reset: true}
   TrainConfig:

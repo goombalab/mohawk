@@ -2,9 +2,9 @@
 # Total: 1 + 1 + 4 + 1 + 4 + 1 + 4 = 16 layers
 
 LOAD:
-# - ./configs/Llama/1B/bases/_hstates.yaml
-# - ./configs/Llama/1B/bases/_supervised.yaml
-- ./configs/Llama/1B/bases/_post_supervised.yaml
+# - ./configs/Llama/1B/bases/_hidden_state_alignment.yaml
+# - ./configs/Llama/1B/bases/_knowledge_distillation.yaml
+- ./configs/Llama/1B/bases/_post_knowledge_distillation.yaml
 
 DistillConfig:
   name: ${ARCH_NAME}

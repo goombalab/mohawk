@@ -1,4 +1,5 @@
 import argparse
+from distill.distill_steps.registry import REGISTRY
 
 
 def _help_parser():
@@ -15,7 +16,7 @@ def _help_parser():
     parser.add_argument("--tokens", help="Local packed int64 token tensor instead of streamed data")
     parser.add_argument("--micro-batch", type=int, default=None)
     parser.add_argument("--seed", type=int, default=None)
-    parser.add_argument("--stage", help="Only run this objective in a multi-stage recipe")
+    parser.add_argument("--stage", choices=REGISTRY, help="Only run this objective in a multi-stage recipe")
     return parser
 
 

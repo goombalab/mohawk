@@ -112,7 +112,7 @@ class DDPTrainingWrapper(BaseTrainingWrapper):
         kwargs = {}
         if self.device.type == "cuda":
             kwargs.update(device_ids=[local_rank], output_device=local_rank)
-        # Some distill steps (e.g. matrices) only backprop through a subset of
+        # Some distill steps (e.g. matrix orientation) only backprop through a subset of
         # the model's parameters, so DDP's reducer needs to know to expect
         # missing grads. Default to False to preserve the perf path.
         kwargs["find_unused_parameters"] = self.config.TrainConfig.get(

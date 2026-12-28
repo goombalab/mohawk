@@ -1,0 +1,18 @@
+LOAD:
+  - ./configs/Phi/1.5B/base/_hidden_state_alignment.yaml
+  - ./configs/Phi/1.5B/hybrid/components.yaml
+
+DistillConfig:
+  name: test5
+  teacher_model: microsoft/phi-1_5 # llama, phi
+  type: hidden_state_alignment
+
+LoadConfig:
+  model:
+    - null
+    - path: <path-to-checkpoint>  # Replace with your checkpoint path
+      strict: false
+  optimizer:
+    - null
+    - path: null
+      strict: false

@@ -15,16 +15,16 @@ job_id = os.environ.get("SLURM_JOBID", "0")
 
 
 def configure_teacher_switch(configs):
-    """Keep one schedule across supervised phases and reserve validation data."""
+    """Keep one schedule across knowledge distillation phases and reserve validation data."""
     for i, cfg in enumerate(configs):
         train = cfg.TrainConfig
         switch = train.get("teacher_switch")
         if not switch:
             continue
-        if (i + 1 >= len(configs) or cfg.DistillConfig.type != "supervised"
-                or configs[i + 1].DistillConfig.type != "supervised"
+        if (i + 1 >= len(configs) or cfg.DistillConfig.type != "knowledge_distillation"
+                or configs[i + 1].DistillConfig.type != "knowledge_distillation"
                 or cfg.TeacherConfig.dir == configs[i + 1].TeacherConfig.dir):
-            raise ValueError("Teacher switching requires two supervised phases with different teachers")
+            raise ValueError("Teacher switching requires two knowledge distillation phases with different teachers")
         next_phase = configs[i + 1]
         if next_phase.OptimizerConfig != cfg.OptimizerConfig:
             raise ValueError("Teacher switching requires one optimizer schedule")

@@ -4,7 +4,7 @@ import torch.distributed as dist
 
 from dataloaders import setup_dataloader
 from evals.eval_api import EvalAPI
-from distill.distill_steps.supervised import assistant_loss_weights, logit_loss
+from distill.distill_steps.knowledge_distillation import assistant_loss_weights, logit_loss
 
 
 class evaluator(EvalAPI):

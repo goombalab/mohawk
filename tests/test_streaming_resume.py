@@ -364,7 +364,7 @@ def test_resume_drains_pending_rows_when_tokenizer_batch_size_changes(instructio
     (False, True, False), (True, True, False), (True, False, True), (True, True, True),
 ])
 def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed, masked, outer):
-    from distill.distill_steps.supervised import assistant_targets
+    from distill.distill_steps.knowledge_distillation import assistant_targets
 
     cfg = instruction_stream
     cfg.Tokenize.assistant_only_loss = masked

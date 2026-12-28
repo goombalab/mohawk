@@ -19,13 +19,12 @@ def Registry(distill_cfg, *, assistant_only_loss=False):
 
 
 REGISTRY = {
-
-    # Distillation steps
-    "supervised": "distill.distill_steps.supervised",
-    "hstates": "distill.distill_steps.hstates",
-    "sequential_hstates": "distill.distill_steps.hstates",
-    "matrices": "distill.distill_steps.matrices",
-    "supervised_instruct": "distill.distill_steps.supervised_instruct",
-    "dpo": "distill.distill_steps.dpo",
-
+    name: f"distill.distill_steps.{name}"
+    for name in (
+        "matrix_orientation",
+        "hidden_state_alignment",
+        "knowledge_distillation",
+        "instruction_tuning",
+        "dpo",
+    )
 }

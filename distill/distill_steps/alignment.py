@@ -7,7 +7,7 @@ import torch
 
 def alignment_backward(student, teacher, tokens, cfg, positions=None):
     """Consume targets during the teacher forward, keeping only one quadratic target live."""
-    from . import hstates, matrices
+    from . import hidden_state_alignment, matrix_orientation
 
     alignment_layers = [i for i, layer in enumerate(student.module.backbone.layers)
                         if any(p.requires_grad for p in layer.parameters())]
@@ -16,7 +16,7 @@ def alignment_backward(student, teacher, tokens, cfg, positions=None):
     losses = []
     if positions is None:
         positions = torch.arange(tokens.size(1), device=tokens.device)[None]
-    match_matrices = cfg.DistillConfig.type == "matrices"
+    match_matrices = cfg.DistillConfig.type == "matrix_orientation"
     kv_heads = teacher.module.config.num_key_value_heads
 
     residuals = {}
@@ -34,11 +34,12 @@ def alignment_backward(student, teacher, tokens, cfg, positions=None):
             )
             if match_matrices:
                 matrix = result["transfer_matrix"]
-                target = matrices.matrix_target(output[1], matrix.size(1), kv_heads,
-                                                cfg.DistillConfig.get("head_mapping", "repeat"))
-                loss = matrices.distance(matrix, target)
+                target = matrix_orientation.matrix_target(
+                    output[1], matrix.size(1), kv_heads, cfg.DistillConfig.get("head_mapping", "repeat")
+                )
+                loss = matrix_orientation.distance(matrix, target)
             else:
-                loss = hstates.distance(result["hidden_states"], output[0])
+                loss = hidden_state_alignment.distance(result["hidden_states"], output[0])
             student.backward(loss / cfg.TrainConfig.accumulation_steps)
             losses.append(loss.detach())
 

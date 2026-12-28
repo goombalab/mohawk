@@ -7,7 +7,7 @@ from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
 from components.cores.attention import teacher_options
-from .supervised import response_inputs
+from .knowledge_distillation import response_inputs
 
 
 def get_logprobs(

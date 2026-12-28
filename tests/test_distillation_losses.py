@@ -5,8 +5,8 @@ import pytest
 import torch
 
 from components.cores.discrete_mamba2_ref import materialize_mixer, ssd_minimal_discrete
-from distill.distill_steps import hstates, matrices, supervised
-from distill.distill_steps.matrices import matrix_target
+from distill.distill_steps import hidden_state_alignment, matrix_orientation, knowledge_distillation
+from distill.distill_steps.matrix_orientation import matrix_target
 from utils.config import Config
 
 
@@ -42,14 +42,14 @@ def test_causal_matrix_matches_recurrence_and_gradients():
 
 def test_alignment_reductions_and_soft_targets():
     x = torch.tensor([[[[3., 4.], [0., 0.]], [[0., 0.], [0., 12.]]]])
-    assert matrices.distance(x, torch.zeros_like(x)).item() == 8.5
-    assert hstates.distance(x, torch.zeros_like(x)).item() == 4.25
-    for objective in (matrices, hstates):
+    assert matrix_orientation.distance(x, torch.zeros_like(x)).item() == 8.5
+    assert hidden_state_alignment.distance(x, torch.zeros_like(x)).item() == 4.25
+    for objective in (matrix_orientation, hidden_state_alignment):
         with pytest.raises(ValueError):
             objective.distance(x, x[:, :1])
     logits = torch.tensor([[1., 2., -1.], [0., 3., 5.]], requires_grad=True)
     teacher = torch.tensor([[0., 1., 2.], [1., 1., -2.]])
-    loss = supervised.cross_entropy(logits, teacher, 1.0)
+    loss = knowledge_distillation.cross_entropy(logits, teacher, 1.0)
     probabilities = teacher.softmax(-1)
     torch.testing.assert_close(loss, -(probabilities * logits.log_softmax(-1)).sum(-1).mean())
     loss.backward()
@@ -79,7 +79,7 @@ def test_llamba_3b_matrix_mapping_stays_within_kv_groups():
     pytest.param(dict(assistant_masks=[[0, 0, 0]]), [[0, 0, 0]], id="empty-reply"),
 ])
 def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected):
-    monkeypatch.setattr(supervised, "get_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(knowledge_distillation, "get_device", lambda: torch.device("cpu"))
     mask = torch.tensor(selected, dtype=torch.bool)
     batch = {key: torch.tensor(value) for key, value in fields.items()}
     batch["input_ids"] = torch.zeros_like(mask, dtype=torch.long)
@@ -91,8 +91,8 @@ def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected)
         return SimpleNamespace(logits=logits)
 
     student.module = SimpleNamespace()
-    loss = supervised.logit_loss(batch, student, lambda **kw: SimpleNamespace(logits=targets), cfg)
-    reference = supervised.cross_entropy(logits[mask], targets[mask], 1.0) if mask.any() else logits.sum() * 0
+    loss = knowledge_distillation.logit_loss(batch, student, lambda **kw: SimpleNamespace(logits=targets), cfg)
+    reference = knowledge_distillation.cross_entropy(logits[mask], targets[mask], 1.0) if mask.any() else logits.sum() * 0
     torch.testing.assert_close(loss, reference)
     expected, = torch.autograd.grad(reference, logits)
     loss.backward()
@@ -101,18 +101,18 @@ def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected)
 
 
 def test_assistant_weights_count_tokens_across_microbatches_and_ranks(monkeypatch):
-    monkeypatch.setattr(supervised, "get_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(knowledge_distillation, "get_device", lambda: torch.device("cpu"))
     def batch(mask):
         return {"input_ids": torch.zeros(1, len(mask)), "assistant_masks": torch.tensor([mask])}
 
     batches = [batch([0, 1, 1, 1]), batch([0, 0, 0, 1]), batch([0, 0, 0, 0])]
-    assert supervised.assistant_loss_weights(batches) == [0.75, 0.25, 0]
-    assert supervised.assistant_loss_weights(batches[-1:]) is None
-    monkeypatch.setattr(supervised.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(supervised.dist, "all_reduce", lambda tensor: tensor.add_(6))
-    monkeypatch.setattr(supervised.dist, "get_world_size", lambda: 2)
-    assert supervised.assistant_loss_weights(batches) == [0.6, 0.2, 0]
-    assert supervised.assistant_loss_weights(batches[-1:]) == [0.0]
+    assert knowledge_distillation.assistant_loss_weights(batches) == [0.75, 0.25, 0]
+    assert knowledge_distillation.assistant_loss_weights(batches[-1:]) is None
+    monkeypatch.setattr(knowledge_distillation.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(knowledge_distillation.dist, "all_reduce", lambda tensor: tensor.add_(6))
+    monkeypatch.setattr(knowledge_distillation.dist, "get_world_size", lambda: 2)
+    assert knowledge_distillation.assistant_loss_weights(batches) == [0.6, 0.2, 0]
+    assert knowledge_distillation.assistant_loss_weights(batches[-1:]) == [0.0]
 
 
 def test_prompt_only_update_does_not_apply_momentum_or_weight_decay():
@@ -155,14 +155,14 @@ def test_packed_mamba_matches_independent_documents():
     torch.testing.assert_close(torch.autograd.grad(actual, inputs, grad), torch.autograd.grad(expected, inputs, grad))
 
 
-def test_registered_supervised_metric_excludes_empty_microbatch(monkeypatch):
+def test_registered_knowledge_distillation_metric_excludes_empty_microbatch(monkeypatch):
     from distill.distill_steps.registry import Registry
 
-    step = Registry(Config(type="supervised"), assistant_only_loss=True)
+    step = Registry(Config(type="knowledge_distillation"), assistant_only_loss=True)
     batches = [{"input_ids": torch.zeros(1, 2), "assistant_masks": torch.tensor([[False, target]])}
                for target in (False, True)]
     losses = iter([torch.tensor(0.), torch.tensor(4.).log()])
-    monkeypatch.setattr(supervised, "logit_loss", lambda *args: next(losses))
+    monkeypatch.setattr(knowledge_distillation, "logit_loss", lambda *args: next(losses))
     wrapper = Config(backward=lambda loss: None)
     update = step.microbatches(iter(batches), Config(accumulation_steps=2), wrapper)
     scores = [step(batch, wrapper, None, None, **options)[0] for batch, options in update]
@@ -216,10 +216,16 @@ def test_flash_packed_sequence_arguments():
         assert options["max_length_" + key] == 3
 
 
-def test_sequential_alignment_uses_shared_step():
+def test_distillation_objective_names():
+    from distill.distill_steps import dpo, instruction_tuning
     from distill.distill_steps.registry import Registry
 
-    assert Registry(Config(type="sequential_hstates")).func is hstates.distill_step
+    for objective in (matrix_orientation, hidden_state_alignment, knowledge_distillation, instruction_tuning, dpo):
+        name = objective.__name__.rsplit(".", 1)[-1]
+        assert Registry(Config(type=name)).func is objective.distill_step
+    for old_name in ("matrices", "hstates", "sequential_hstates", "supervised", "supervised_instruct"):
+        with pytest.raises(KeyError):
+            Registry(Config(type=old_name))
 
 
 class ResponseModel:
@@ -238,7 +244,7 @@ class ResponseModel:
         self.loss = loss
 
 
-@pytest.mark.parametrize("objective", ["supervised_instruct", "dpo"])
+@pytest.mark.parametrize("objective", ["instruction_tuning", "dpo"])
 def test_response_objectives_preserve_boundaries_and_scale_backward(objective, monkeypatch):
     from importlib import import_module
     from distill.distill_steps.registry import Registry
@@ -266,9 +272,9 @@ def test_response_objectives_preserve_boundaries_and_scale_backward(objective, m
 
 @pytest.mark.parametrize("objective", ["instruct", "soft", "dpo"])
 def test_response_loss_and_gradients_match_unpadded_rows(monkeypatch, objective):
-    from distill.distill_steps import dpo, supervised_instruct
+    from distill.distill_steps import dpo, instruction_tuning
 
-    module = dpo if objective == "dpo" else supervised_instruct
+    module = dpo if objective == "dpo" else instruction_tuning
     monkeypatch.setattr(module, "get_device", lambda: torch.device("cpu"))
     cfg = Config(TrainConfig=Config(accumulation_steps=1), ComponentsConfig=Config(input=Config(vocab_size=6)),
                  DistillConfig=Config(temperature=1.0))

@@ -68,7 +68,7 @@ import torch.distributed as dist
 from transformers import AutoModelForCausalLM
 
 from dataloaders import setup_dataloader
-from distill.distill_steps.supervised import assistant_targets, append_boundary_target
+from distill.distill_steps.knowledge_distillation import assistant_targets, append_boundary_target
 from components.cores.attention import teacher_options
 from evals.eval_api import EvalAPI
 from utils.distributed import barrier, get_device, world_size

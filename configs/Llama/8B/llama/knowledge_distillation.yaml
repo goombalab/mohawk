@@ -1,0 +1,12 @@
+LOAD:
+- ./configs/Llama/8B/bases/_knowledge_distillation.yaml
+- ./configs/Llama/8B/bases/llama.yaml
+
+DistillConfig:
+  name: llama
+
+LoadConfig:
+  model:
+    # Replace with your checkpoint path or use the template variable below
+    - path: <path-to-checkpoint>  # Or: ${ManagementConfig.paths.save_dir}/hidden_state_alignment
+      strict: true

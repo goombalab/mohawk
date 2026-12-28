@@ -8,7 +8,7 @@ from transformers import AutoTokenizer
 
 from dataloaders import Batches, PackingDataLoader, Repeat, RoundRobinLoader, TokenizedDataLoader, pad, setup_dataloader
 from dataloaders.collators import setup_collate_fn
-from distill.distill_steps.supervised import assistant_targets
+from distill.distill_steps.knowledge_distillation import assistant_targets
 from utils.config import Config, load_config
 
 
@@ -267,7 +267,7 @@ def test_packed_reply_targets_survive_boundaries(chat_tokenizer, continuous, len
 
 @pytest.mark.parametrize("length", [4, 5, 7])
 def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
-    from distill.distill_steps.supervised import append_boundary_target
+    from distill.distill_steps.knowledge_distillation import append_boundary_target
     from distill.utils import configure_schedule
 
     rows = [{"instruction": "one", "output": "one two three"}] * 10

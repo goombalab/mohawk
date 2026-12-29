@@ -2,6 +2,7 @@ from typing import Dict, List
 
 import torch
 
+from components._factory import compiled_pointwise
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
@@ -11,6 +12,13 @@ from .alignment import alignment_backward, teacher_states
 def distance(student, teacher):
     if student.shape != teacher.shape:
         raise ValueError(f"{student.shape} != {teacher.shape}")
+    norm = _mean_distance
+    if student.is_cuda and not torch.compiler.is_compiling():
+        norm = compiled_pointwise(norm)
+    return norm(student, teacher)
+
+
+def _mean_distance(student, teacher):
     return torch.linalg.vector_norm(student.float() - teacher.float(), dim=-1).mean()
 
 

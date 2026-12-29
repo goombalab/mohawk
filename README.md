@@ -36,6 +36,12 @@ lets the kernel builds use the installed PyTorch version.
 python -m pip install --no-build-isolation -r requirements-cuda.txt
 ```
 
+CUDA training uses FLA's `chunk_simple_gla` for discrete Mamba-2 layers with one
+query/key head per value head and even state and head widths. The CUDA requirements
+include `fla-core`. Packed documents use the same boundaries as attention. Other
+layouts, evaluation and installations without FLA retain the Mamba-SSM scan when available. CPU runs
+and `use_ref_impl: true` use the reference implementation. No Mamba-SSM patch is required.
+
 FlashAttention is optional and can be installed separately.
 
 ```bash
@@ -74,6 +80,56 @@ torchrun --standalone --nproc-per-node=8 run.py \
 Use a Slurm allocation sized for the student, teacher, data and checkpoints. Multi-process runs default to FSDP. Set `wrapper_type: ddp` in `TrainConfig` or `TeacherConfig` for replication. CUDA enables BF16 autocast. Set `MOHAWK_ALLOW_CPU_TRAINING=1` for small CPU runs. The default microbatch is one sequence per rank. The global batch must be divisible by the microbatch times the number of ranks. Training rounds each budget down to whole optimizer steps. For an offline token stream, pass `--tokens /path/to/tokens.pt` with a contiguous int64 token tensor saved by PyTorch. The tensor is cycled and shared across stages in this mode. Teachers must be available locally or through Hugging Face, including access to the 70B teacher for Llamba.
 
 All recipes use the same trainer. Each entry under `Stages` overrides the shared config sections for one phase. Use `--stage matrix_orientation`, `--stage hidden_state_alignment` or `--stage knowledge_distillation` with the same recipe and output root to run one objective. A later objective requires the preceding checkpoint. Comma-separated configs run in order.
+
+### Muon
+
+The Llama 1B retrieval recipe defaults to microbatches of 32 for alignment and 16 for distillation, with activation checkpointing off in both stages. Four GPUs use one and two accumulation steps respectively, for a global batch of 128. Pass `--micro-batch` to override both stages, for example `--micro-batch 16` on eight GPUs.
+
+Alignment replicates the frozen teacher across GPUs while the student remains sharded. Distillation shards both models and projects 8,192 token positions at a time over the full vocabulary. Each student logit chunk is reused for its gradient, and projection weight gradients accumulate in FP32. The chunked path targets dense CUDA batches with tied student embeddings, a fused Llama teacher and unit temperature. Masked batches use the standard loss. Set `DistillConfig.logit_chunk_size` to zero to disable chunking.
+
+The Llama 1B retrieval pipeline uses Muon for hidden matrices. Peak matrix learning rates are 0.001 for hidden-state alignment and 0.0001 for distillation. The AdamW groups use one tenth of those rates. These settings were evaluated in short training runs. Other recipes default to AdamW. To enable Muon in another pipeline or an individual stage, only the optimizer name is required.
+
+```yaml
+OptimizerConfig:
+  optimizer: Muon
+  muon:
+    momentum: 0.95
+    nesterov: true
+    ns_steps: 5
+    adjust_lr_fn: match_rms_adamw
+```
+
+Muon updates trainable 2D hidden weights. AdamW updates embeddings, the language modeling head, biases, normalization vectors and other non-matrix weights. Tied embeddings are updated once. Both groups inherit the stage learning rate and weight decay. Set `muon.lr` or `muon.weight_decay` to override either for hidden matrices. The scheduler applies the same multiplier to both rates.
+
+Use a PyTorch build with `torch.optim.Muon`. With FSDP, momentum stays on the original shards. Each matrix is routed to one rank for orthogonalization. Mohawk batches matching shapes in pairs and overlaps communication with computation. This path uses PyTorch's internal Muon helpers and was tested with PyTorch 2.11. FSDP CPU offload with NCCL is unsupported. When switching optimizers, load model weights only. To resume an existing Muon run, restore optimizer and scheduler state as usual.
+
+### Reproducing the RAD Llama 1B throughput benchmark
+
+Use four GPUs, the CUDA dependencies, FlashAttention and access to the Llama teacher and datasets. From the repository root, create a short run with 20 retained heads. The shipped recipe uses 10. Both phases run for 100 optimizer updates with Muon, FP32 student master weights, BF16 mixed precision and a frozen BF16 teacher.
+
+```bash
+mkdir -p runs
+export RAD_RUN=$(mktemp -d "$PWD/runs/rad-bench.XXXXXXXX")
+python - <<'PY'
+import os
+from pathlib import Path
+from utils.config import load_config
+
+cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False)
+cfg.DistillConfig.heads = 20
+for stage in cfg.Stages:
+    stage.TrainConfig.n_tokens = 100 * 128 * 2048
+cfg.save(Path(os.environ["RAD_RUN"]) / "pipeline.yaml")
+PY
+torchrun --standalone --nproc-per-node=4 run.py \
+  --config "$RAD_RUN/pipeline.yaml" --output "$RAD_RUN/checkpoints"
+```
+
+The recipe uses microbatches of 32 for alignment and 16 for distillation. Each update processes 262,144 tokens. To repeat only distillation, reuse the output directory and append `--stage knowledge_distillation` to the command. This reloads the alignment checkpoint and replaces the distillation checkpoint.
+
+For comparable measurements, synchronize CUDA on every rank at each optimizer step boundary in `Evaluator.set_step`. Reset peak memory statistics after initialization at step 0. Measure elapsed wall time from the end of step 10 through step 100, including data loading, accumulation and the optimizer. Divide `90 * 128 * 2048` by the slowest rank's elapsed seconds and by four for tokens/s/GPU. Report the largest `torch.cuda.max_memory_allocated()` across ranks over all 100 steps in decimal GB. Exclude checkpoint I/O and profiler runs. Estimate the 7B-token distillation time by multiplying the mean step duration by 26,702.
+
+Record the revision, GPU model, library versions, attention backend, dataset shards and alignment checkpoint alongside results. This command uses the configured FlashAttention-2 teacher, SDPA student and streamed FineWeb-Edu and FineMath data. The local runs used four H100 80 GB GPUs, PyTorch 2.11.0+cu126, Triton 3.8.0, Transformers 4.55.4, FLA Core 0.6.2 and causal-conv1d 1.6.2.post1. They also used an FA3 teacher override (`_flash_attn3_cuda_47281f5`) and cached Parquet shards. Hardware-specific GEMM tuning was a separate experiment. Expect differences in throughput and training trajectories.
 
 ### Data loading
 

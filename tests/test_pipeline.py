@@ -36,6 +36,14 @@ RECIPES = {
 }
 
 
+def assert_retrieval_layout(model, heads, slots):
+    layers = model.backbone.layers
+    assert sum(block.att_heads for block in layers) == heads
+    for block in layers:
+        assert isinstance(block, Registry("DoubleMixerBlock"))
+        assert block.att_heads + block.ssm_heads == slots
+
+
 @pytest.mark.parametrize("recipe", RECIPES)
 def test_published_shapes_and_schedules(recipe):
     width, depth, budgets = RECIPES[recipe]
@@ -79,7 +87,7 @@ def test_published_shapes_and_schedules(recipe):
         assert pack.epochs * pack.epoch_tokens == train.n_tokens
         assert (train.steps - 1) * width < train.n_tokens <= train.steps * width
     else:
-        assert sum(b.att_heads for b in layers) == 10
+        assert_retrieval_layout(model, 10, c.MixerModel.input.num_attention_heads)
         assert all(b.att_heads + b.ssm_heads == width // b.head_dim for b in layers)
         assert all(s.TrainDataConfig.RoundRobinLoader.ratio == [1, 1] for s in stages)
 
@@ -110,6 +118,10 @@ def local_pipeline(recipe, root, *, streaming=False):
         # Two optimizer updates, with accumulation and a partial final SSD chunk.
         stage.TrainConfig.effective_batch_size = 2
         data = stage.get("TrainDataConfig", cfg.TrainDataConfig)
+        if set(data) == {"TorchDataLoader"}:
+            # The tiny fixture uses the base dataset and one example per microbatch.
+            data.TorchDataLoader.batch_size = 1
+            data = cfg.TrainDataConfig
         if "RoundRobinLoader" in data:
             for source in data.RoundRobinLoader.train_data_configs:
                 source.TrainDataConfig.PackingDataLoader.max_seq_len = 13
@@ -473,11 +485,7 @@ def test_retrieval_head_layout(recipe, heads):
     with torch.device("meta"):
         model = build_local_model(cfg.ComponentsConfig, device="meta", dtype=torch.float32,
                                   attn_implementation="eager")
-    assert sum(b.att_heads for b in model.backbone.layers) == heads
-    slots = cfg.ComponentsConfig.MixerModel.input.num_attention_heads
-    for block in model.backbone.layers:
-        assert isinstance(block, Registry("DoubleMixerBlock"))
-        assert block.att_heads + block.ssm_heads == slots
+    assert_retrieval_layout(model, heads, cfg.ComponentsConfig.MixerModel.input.num_attention_heads)
 
 
 def test_hermes_epoch_budget():
@@ -636,7 +644,7 @@ def test_transfer_cli_reuses_student_initialization(tmp_path, monkeypatch, offli
     model = build_n_load_model(str(output), device="cpu").model
     teacher = AutoModelForCausalLM.from_pretrained(tmp_path / "base")
     assert torch.equal(model.backbone.embedding.weight, teacher.model.embed_tokens.weight)
-    assert sum(b.att_heads for b in model.backbone.layers) == 3
+    assert_retrieval_layout(model, 3, 4)
 
 
 def test_stage_merges_before_interpolation_and_head_selection():
@@ -980,3 +988,32 @@ def test_teacher_forward_and_generate_use_shared_inference_context(wrapper_name,
     assert not wrapper(x).requires_grad
     assert not wrapper.generate(x).requires_grad
     torch.testing.assert_close(wrapper.generate(x), torch.full_like(x, 3))
+
+
+@pytest.mark.parametrize("world_size,options,expected", [
+    pytest.param(4, [], [(32, 1), (16, 2)], id="defaults"),
+    pytest.param(1, ["--micro-batch", "16"], [(16, 8), (16, 8)], id="microbatch-override"),
+])
+def test_rad_llama_stage_settings(monkeypatch, world_size, options, expected):
+    monkeypatch.setattr("distill.utils.world_size", world_size)
+    path = "configs/Llama/1B/hybrid/pipeline.yaml"
+    args = run._help_parser().parse_args(["--config", path, *options])
+    stages = prepare_stages(load_config(path, resolve=False), args)
+    alignment, distillation = stages
+    for stage in stages:
+        assert stage.TeacherConfig.attn_implementation == "flash_attention_2"
+        assert stage.TeacherConfig.fuse_decoder is True
+        assert stage.OptimizerConfig.optimizer == "Muon"
+        assert stage.OptimizerConfig.muon.lr == pytest.approx(10 * stage.OptimizerConfig.lr)
+        assert stage.TrainDataConfig.TorchDataLoader.num_workers == 1
+        assert stage.TrainConfig.activation_checkpointing is False
+    assert distillation.DistillConfig.logit_chunk_size == 8192
+    assert alignment.TeacherConfig.wrapper_type == "ddp"
+    assert distillation.TeacherConfig.get("wrapper_type", "fsdp") == "fsdp"
+    assert alignment.TrainConfig.sharding_strategy == "SHARD_GRAD_OP"
+    assert distillation.TrainConfig.sharding_strategy == "FULL_SHARD"
+    assert alignment.TrainConfig.replicate_frozen_embedding
+    assert not distillation.TrainConfig.get("replicate_frozen_embedding", False)
+    assert [(s.TrainDataConfig.TorchDataLoader.batch_size, s.TrainConfig.accumulation_steps)
+            for s in stages] == expected
+    assert all(s.TrainConfig.effective_batch_size == 128 for s in stages)

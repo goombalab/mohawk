@@ -178,6 +178,9 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
                 if missing:
                     raise ValueError(f"Missing weights during lazy initialization: {missing}")
 
+    if mode == "inference" and details_cfg.get("fuse_decoder") and torch.cuda.is_available():
+        from components.blocks.DoubleMixerBlock import fuse_teacher_layers
+        fuse_teacher_layers(model)
     if on_load is not None:
         on_load(model)
     barrier()

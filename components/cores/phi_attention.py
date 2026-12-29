@@ -30,7 +30,8 @@ class Mixer(CachedAttention):
         positions = torch.arange(past, past + length, device=hidden_states.device)
         if position_ids is None:
             position_ids = positions[None]
-        options = attention_options(position_ids, hidden_states.dtype, "eager", past=past, causal=True)
+        options = attention_options(position_ids, hidden_states.dtype, "eager", past=past, causal=True,
+                                    packing=kwargs.get("packing"))
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
         output, weights = self.self_attn(

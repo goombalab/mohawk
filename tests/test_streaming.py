@@ -112,7 +112,7 @@ def test_workers_reserve_only_the_held_out_batch(sharded_stream):
     assert [b["input_ids"].tolist() for b in batches] == [[[5, 0, 6, 0]], [[51, 0, 52, 0]]]
 
 
-def test_single_worker_pool_and_native_mapped_source(monkeypatch, streams):
+def test_single_worker_pool_and_native_mapped_source(streams, hf_rows):
     from torch.utils.data import DataLoader
     from torchdata.stateful_dataloader import StatefulDataLoader
     from dataloaders.collators import TokenizedDataLoader
@@ -121,8 +121,7 @@ def test_single_worker_pool_and_native_mapped_source(monkeypatch, streams):
     data.HFDataset.streaming = False
     data.TorchDataLoader.num_workers = 2
     data.PackingDataLoader.max_seq_len = 2
-    rows = datasets.Dataset.from_dict({"text": ["1", "2", "3", "4"]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kwargs: {"train": rows})
+    hf_rows({"text": ["1", "2", "3", "4"]})
     assert not issubclass(TokenizedDataLoader, DataLoader)
     loader = setup_dataloader(data)
     iterator = iter(loader)
@@ -372,26 +371,3 @@ def test_mixture_schedule_matches_iteration_for_partial_rotations():
         for i in range(count):
             row[rotation.source(i)] += 1
     assert list(rotation.shares(counts)) == list(map(list, zip(*expected)))
-
-
-@pytest.mark.parametrize("padded", [True, False])
-def test_plain_text_tokenizer_batches_keep_individual_rows(instruction_stream, monkeypatch, padded):
-    rows = datasets.Dataset.from_dict({"text": ["one", "two three", "one two three", "three"]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset()})
-    cfg = instruction_stream
-    cfg.Tokenize = Config(tokenizer="fixture", collate_type="text", batch_size=3)
-    if padded:
-        cfg.loaders.append("PaddingDataLoader")
-        cfg.PaddingDataLoader = Config(max_seq_len=4)
-    cfg.loaders.append("TorchDataLoader")
-    cfg.TorchDataLoader = Config(batch_size=2)
-    loader = setup_dataloader(cfg)
-    it = iter(loader)
-    first = next(it)
-    assert first["input_ids"].shape == (2, 4 if padded else 2)
-    assert first["attention_mask"].sum(1).tolist() == [1, 2]
-    resumed = setup_dataloader(cfg)
-    resumed.load_state_dict(loader.state_dict())
-    second = next(iter(resumed))
-    torch.testing.assert_close(second, next(it))
-    assert second["attention_mask"].sum(1).tolist() == [3, 1]

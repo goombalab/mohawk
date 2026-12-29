@@ -547,7 +547,8 @@ def test_config_composition_and_ordered_checkpoint_renames(tmp_path):
     assert filter_keys({"q_proj.weight": 1}, rename=restored.rename) == {"self_attn.q_proj.weight": 1}
 
 
-def test_credentials_stay_out_of_training_artifacts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["offline", "disabled"])
+def test_credentials_stay_out_of_training_artifacts(tmp_path, monkeypatch, mode):
     from contextlib import nullcontext
     from unittest.mock import Mock
     from utils import logging
@@ -555,24 +556,39 @@ def test_credentials_stay_out_of_training_artifacts(tmp_path, monkeypatch):
 
     cfg = Config(ManagementConfig=Config(
         wandb=Config(key="private-wandb", project="project", entity="entity"),
-        env_vars=Config(HF_TOKEN="private-hf", WANDB_API_KEY="private-api", WANDB_MODE="offline")),
+        env_vars=Config(HF_TOKEN="private-hf", WANDB_API_KEY="private-api", WANDB_MODE=mode)),
         DistillConfig=Config(name="test"), eos_token="end")
     login = Mock()
     start = Mock(return_value=nullcontext(Mock(dir=str(tmp_path))))
     monkeypatch.setattr(logging.wandb, "login", login)
     monkeypatch.setattr(logging.wandb, "init", start)
-    monkeypatch.setenv("WANDB_MODE", "offline")
+    monkeypatch.setenv("WANDB_MODE", mode)
+    if mode == "disabled":
+        cfg = resolve_config(Config(
+            **cfg, alias="${ManagementConfig.env_vars.HF_TOKEN}",
+            headers=Config(Authorization="Bearer ${alias}", custom="key=${ManagementConfig.wandb.key}"),
+            values=["${alias}", "public-${DistillConfig.name}"],
+        ))
     with logging.init_logging(cfg):
         cfg.save(tmp_path / "config.yaml")
         write_checkpoint_files({"x": torch.zeros(1)}, tmp_path, config=cfg)
-    login.assert_called_once_with(key="private-wandb")
-    assert cfg.ManagementConfig.env_vars.HF_TOKEN == "private-hf"
+
     exported = start.call_args.kwargs["config"]
-    assert exported["ManagementConfig"]["env_vars"]["WANDB_MODE"] == "offline"
+    assert cfg.ManagementConfig.env_vars.HF_TOKEN == "private-hf"
+    assert exported["ManagementConfig"]["env_vars"]["WANDB_MODE"] == mode
     assert exported["eos_token"] == "end"
     assert "private-" not in str(exported)
     for name in ("config.json", "config.yaml", "main.log"):
         assert "private-" not in (tmp_path / name).read_text()
+    if mode == "offline":
+        login.assert_called_once_with(key="private-wandb")
+    else:
+        login.assert_not_called()
+        assert "private-" not in repr(cfg) + repr(cfg.headers)
+        assert exported["values"][1] == "public-test"
+        assert cfg.headers.Authorization == "Bearer private-hf"
+        assert cfg.headers.custom == "key=private-wandb"
+        assert cfg.to_dict()["values"][0] == "private-hf"
 
 
 def test_incomplete_checkpoint_rejected_by_config_and_tokenizer_readers(tmp_path, native_checkpoint):
@@ -613,35 +629,6 @@ def test_phi_presets_use_registered_native_components():
             assert isinstance(model, Registry("LayeredMambaLM"))
 
 
-def test_resolved_credentials_are_runtime_only(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-    from utils import logging
-    from utils.weights_utils import write_checkpoint_files
-
-    cfg = resolve_config(Config(
-        ManagementConfig=Config(
-            wandb=Config(project="test", entity="test", key="dummy-wandb"),
-            env_vars=Config(HF_TOKEN="dummy-hf")),
-        DistillConfig=Config(name="test"),
-        alias="${ManagementConfig.env_vars.HF_TOKEN}",
-        headers=Config(Authorization="Bearer ${alias}", custom="key=${ManagementConfig.wandb.key}"),
-        values=["${alias}", "public-${DistillConfig.name}"],
-    ))
-    start = Mock()
-    monkeypatch.setattr(logging.wandb, "init", start)
-    monkeypatch.setenv("WANDB_MODE", "disabled")
-    logging.init_wandb(cfg)
-    cfg.save(tmp_path / "config.yaml")
-    write_checkpoint_files({"x": torch.zeros(1)}, tmp_path, config=cfg)
-    for exported in (repr(cfg), repr(cfg.headers), str(start.call_args.kwargs["config"]),
-                     (tmp_path / "config.yaml").read_text(), (tmp_path / "config.json").read_text()):
-        assert "dummy-" not in exported
-    assert start.call_args.kwargs["config"]["values"][1] == "public-test"
-    assert cfg.headers.Authorization == "Bearer dummy-hf"
-    assert cfg.headers.custom == "key=dummy-wandb"
-    assert cfg.to_dict()["values"][0] == "dummy-hf"
-
-
 @pytest.mark.parametrize("master", [True, False])
 def test_incomplete_pretrained_teacher_rejected_before_hf_load(tmp_path, monkeypatch, master):
     from distill.main import load_teacher
@@ -658,3 +645,107 @@ def test_aliased_wandb_section_keeps_key_private():
     cfg = resolve_config(Config(wandb=Config(key="dummy-key", mode="offline"), backup="${wandb}"))
     assert cfg.backup.key == "dummy-key"
     assert cfg.to_dict(redact=True)["backup"] == {"key": "[REDACTED]", "mode": "offline"}
+
+
+def test_fsdp_restore_separates_shared_adam_steps(tmp_path, monkeypatch):
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from training_wrapper import FSDPTrainingWrapper
+
+    model = torch.nn.Linear(4, 3)
+    optimizer = torch.optim.AdamW(model.parameters())
+    model(torch.ones(1, 4)).sum().backward()
+    optimizer.step()
+    state = optimizer.state_dict()
+    # Older FSDP exports gave every parameter in a flat block the same tensor.
+    state["state"][1]["step"] = state["state"][0]["step"]
+    path = tmp_path / "optimizer.pth"
+    torch.save(state, path)
+    monkeypatch.setattr(FSDP, "scatter_full_optim_state_dict", lambda state, model: state)
+    wrapper = FSDPTrainingWrapper(model=model, optimizer=optimizer)
+    wrapper._restore_optimizer(path)
+    optimizer.step()
+    assert [s["step"].item() for s in optimizer.state.values()] == [2, 2]
+
+
+def test_selective_checkpoint_preserves_outputs_and_gradients():
+    from copy import deepcopy
+    from training_wrapper.BaseTrainingWrapper import BaseTrainingWrapper
+
+    ref = torch.nn.Sequential(torch.nn.Sequential(
+        torch.nn.Linear(32, 64, bias=False), torch.nn.SiLU(), torch.nn.Linear(64, 32, bias=False),
+    ))
+    model = deepcopy(ref)
+    wrapper = BaseTrainingWrapper(model=model)
+    wrapper.config = Config(TrainConfig=Config(activation_checkpointing="selective"))
+    wrapper._checkpoint_layers(list(model))
+    assert list(model.state_dict()) == list(ref.state_dict())
+    x = torch.randn(2, 7, 32, requires_grad=True)
+    actual, expected = model(x), ref(x)
+    torch.testing.assert_close(actual, expected)
+    grad = torch.randn_like(actual)
+    got = torch.autograd.grad(actual, (x, *model.parameters()), grad)
+    want = torch.autograd.grad(expected, (x, *ref.parameters()), grad)
+    torch.testing.assert_close(got, want)
+
+
+def test_alignment_excludes_only_frozen_embedding_from_fsdp(monkeypatch):
+    from importlib import import_module
+
+    fsdp = import_module("training_wrapper.FSDPTrainingWrapper")
+    monkeypatch.setattr(fsdp.torch_dist, "is_initialized", lambda: True)
+    captured = {}
+
+    def wrap(module, **options):
+        captured.update(options)
+        return module
+
+    monkeypatch.setattr(fsdp, "_GenerationFSDP", wrap)
+    model = torch.nn.Module()
+    model.backbone = torch.nn.Module()
+    model.backbone.embedding = torch.nn.Embedding(8, 4)
+    model.backbone.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+    wrapper = fsdp.FSDPTrainingWrapper(config=Config(TrainConfig=Config(replicate_frozen_embedding=True)))
+    wrapper._model = model
+    wrapper.cpu_offload = False
+    wrapper.use_orig_params = True
+    with pytest.raises(ValueError, match="frozen embedding"):
+        wrapper._setup_fsdp("SHARD_GRAD_OP", False)
+    model.backbone.embedding.requires_grad_(False)
+    wrapper._setup_fsdp("SHARD_GRAD_OP", False)
+    assert captured["ignored_modules"] == [model.backbone.embedding]
+    assert captured["sharding_strategy"].name == "SHARD_GRAD_OP"
+
+
+def test_partial_checkpointing_keeps_prefix_and_replays_suffix():
+    from training_wrapper.BaseTrainingWrapper import BaseTrainingWrapper
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    wrapper = BaseTrainingWrapper(model=model)
+    wrapper.config = Config(TrainConfig=Config(activation_checkpointing="selective", uncheckpointed_layers=1))
+    first = model[0]
+    wrapper._checkpoint_layers(list(model))
+    assert model[0] is first and isinstance(model[1], CheckpointWrapper)
+    model(torch.randn(2, 4)).sum().backward()
+    assert all(p.grad is not None for p in model.parameters())
+    wrapper.config.TrainConfig.uncheckpointed_layers = -1
+    with pytest.raises(ValueError, match="uncheckpointed_layers"):
+        wrapper._checkpoint_layers(list(model))
+
+
+def test_teacher_fusion_preserves_attention_hooks_and_hidden_states():
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from components.blocks.DoubleMixerBlock import fuse_teacher_layers
+
+    cfg = LlamaConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                      num_attention_heads=4, num_key_value_heads=2, vocab_size=64)
+    model = LlamaForCausalLM(cfg).eval()
+    tokens = torch.arange(16).reshape(2, 8)
+    calls = []
+    model.model.layers[0].self_attn.register_forward_hook(lambda *args: calls.append(1))
+    with torch.no_grad():
+        expected = model(tokens, use_cache=False).logits
+        fuse_teacher_layers(model)
+        actual = model(tokens, use_cache=False).logits
+    torch.testing.assert_close(actual, expected)
+    assert len(calls) == 2

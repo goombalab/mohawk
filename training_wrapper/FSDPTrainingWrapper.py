@@ -21,9 +21,15 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
     def _prepare_model(self, sharding_strategy="HYBRID_SHARD", cpu_offload=False,
                        activation_checkpointing=True, **kwargs):
         self.cpu_offload = cpu_offload
-        self.use_orig_params = self.compile_model
+        # FSDP pads original parameters to 16-byte boundaries. Otherwise a
+        # per-head vector can misalign every subsequent BF16 projection.
+        self.use_orig_params = self.mode == "train" or self.compile_model
+        if self.mode == "train" and self.config.OptimizerConfig.optimizer == "Muon":
+            from distill.muon import hidden_matrix_shapes
+
+            self._matrix_shapes = hidden_matrix_shapes(self._model)
         self._compile_model()
-        self._model = self._setup_fsdp(sharding_strategy, activation_checkpointing and self.mode == "train")
+        self._model = self._setup_fsdp(sharding_strategy, self.mode == "train" and activation_checkpointing)
 
     @property
     def module(self):
@@ -97,14 +103,6 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                 "FSDP will wrap the whole module."
             )
 
-        # USE ORIGINAL PARAMS?
-        # Cannot flatten params if some are not trainable and some are
-        if len(set([p.requires_grad for p in self._model.parameters()])) > 1:
-            logger.warning(
-                "Cannot flatten params if some are not trainable and some are."
-                " Setting use_orig_params=True."
-            )
-            self.use_orig_params = True
         kwargs["use_orig_params"] = self.use_orig_params
         
         if self.weights_from_rank0:
@@ -112,6 +110,18 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                 kwargs["sync_module_states"] = True
             else:
                 self._broadcast_weights_from_rank0()
+
+        # Layerwise alignment never looks up tokens. Sharding the frozen
+        # embedding on the root gathers it again for every layer invocation.
+        if self.mode == "train" and self.config.TrainConfig.get("replicate_frozen_embedding", False):
+            embedding = self._model.backbone.embedding
+            if embedding.weight.requires_grad:
+                raise ValueError("Only a frozen embedding can be excluded from FSDP")
+            embedding.to(self.device)
+            if self.weights_from_rank0 and self.device.type == "cuda":
+                # FSDP skips ignored parameters when synchronizing module state.
+                torch_dist.broadcast(embedding.weight, src=0)
+            kwargs["ignored_modules"] = [embedding]
 
         # CPU OFFLOAD
         if self.cpu_offload:
@@ -137,6 +147,32 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
     def _restore_optimizer(self, path):
         state = torch.load(path, map_location="cpu", weights_only=True) if is_master else None
         self.optimizer.load_state_dict(FSDP.scatter_full_optim_state_dict(state, self._model))
+        # Older flat-parameter checkpoints share one Adam step tensor per
+        # block. Each original parameter now increments its own counter.
+        for values in self.optimizer.state.values():
+            if torch.is_tensor(values.get("step")):
+                values["step"] = values["step"].clone()
+
+    def _full_optimizer_state(self):
+        if not self.optimizer:
+            return None
+        if not hasattr(self, "_matrix_shapes"):
+            return FSDP.optim_state_dict(self._model, self.optimizer)
+
+        # FSDP gathers one tensor per state key across an entire flat block.
+        # Give both groups the same layout only during this collective. Never
+        # materialize a second momentum matrix in the live optimizer.
+        local = self.optimizer.state_dict()
+        for key, values in local["state"].items():
+            if "momentum_buffer" in values:
+                buf = values["momentum_buffer"]
+                local["state"][key] = {"exp_avg": buf, "exp_avg_sq": buf.new_zeros(()).expand_as(buf)}
+        full = FSDP.optim_state_dict(self._model, self.optimizer, optim_state_dict=local)
+        if full:
+            for name in full["param_groups"][0]["params"]:
+                if name in full["state"]:
+                    full["state"][name] = {"momentum_buffer": full["state"][name]["exp_avg"]}
+        return full
 
     def _checkpoint_state(self):
         full_state_config = fsdp_module.FullStateDictConfig(offload_to_cpu=torch.cuda.is_available(), rank0_only=True)
@@ -149,5 +185,5 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
             optim_state_dict_config=full_optim_config,
         ):
             weights = self._model.state_dict()
-            optimizer = FSDP.optim_state_dict(self._model, self.optimizer) if self.optimizer else None
+            optimizer = self._full_optimizer_state()
         return weights, optimizer

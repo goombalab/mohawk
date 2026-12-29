@@ -81,11 +81,26 @@ class BaseTrainingWrapper:
         if not layers:
             logger.warning("Activation checkpointing requires transformer layers.")
             return
-        classes = tuple({type(layer) for layer in layers})
+        # Trade spare memory for less replay, including opaque recurrent kernels.
+        skip = self.config.TrainConfig.get("uncheckpointed_layers", 0)
+        if not isinstance(skip, int) or skip < 0:
+            raise ValueError("uncheckpointed_layers must be a nonnegative integer")
+        selected = set(layers[skip:])
+        options = {}
+        if self.config.TrainConfig.get("activation_checkpointing") == "selective":
+            from torch.utils import checkpoint
+
+            # Cache linear projections while recomputing attention matrices and pointwise ops.
+            if hasattr(checkpoint, "create_selective_checkpoint_contexts"):
+                options["context_fn"] = partial(
+                    checkpoint.create_selective_checkpoint_contexts, [torch.ops.aten.mm.default]
+                )
+            else:
+                logger.warning("Selective checkpointing unavailable in this PyTorch version. Using full checkpointing.")
         apply_activation_checkpointing(
             self._model,
-            checkpoint_wrapper_fn=partial(checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT),
-            check_fn=lambda module: isinstance(module, classes),
+            checkpoint_wrapper_fn=partial(checkpoint_wrapper, checkpoint_impl=CheckpointImpl.NO_REENTRANT, **options),
+            check_fn=lambda module: module in selected,
         )
 
     def _restore_scheduler(self, load_cfg):
@@ -110,7 +125,7 @@ class BaseTrainingWrapper:
             return
         train = self.config.TrainConfig
         options = self.config.OptimizerConfig
-        self.optimizer = setup_optimizer(self._model, options)
+        self.optimizer = setup_optimizer(self._model, options, getattr(self, "_matrix_shapes", None))
         self.scheduler = setup_scheduler(self.optimizer, options, train.n_batches // train.get("accumulation_steps", 1))
         load = self.config.get("LoadConfig")
         if load and load.get("optimizer"):

@@ -1,3 +1,5 @@
+from copy import copy
+
 from components.cores.attention import CachedAttention, attention_options
 from components._factory import apply_module_factory_kwargs
 import torch
@@ -63,9 +65,20 @@ class Mixer(CachedAttention):
         if position_ids is None:
             position_ids = cache_position.unsqueeze(0)
             
+        attention = self.self_attn
+        backend = self.model_cfg["_attn_implementation"]
+        if return_mixer_matrix and backend == "sdpa":
+            # Only eager attention returns weights. Share projections without
+            # mutating the live module or changing subsequent training calls.
+            attention = copy(attention)
+            attention.config = copy(attention.config)
+            attention.config._attn_implementation = backend = "eager"
+
+        packing = kwargs.pop("packing", None)
         if attention_mask is None:
             options = attention_options(position_ids.expand(hidden_states.size(0), -1), hidden_states.dtype,
-                                        self.model_cfg["_attn_implementation"], past=past_seen_tokens, causal=True)
+                                        backend, past=past_seen_tokens, causal=True,
+                                        packing=packing)
             attention_mask = options.pop("attention_mask", None)
             kwargs.update(options)
 
@@ -84,7 +97,7 @@ class Mixer(CachedAttention):
             kwargs['cu_seq_lens_k'] = cu_seq_lens
 
         # Perform the attention operation
-        attn_output, attn_weights = self.self_attn(
+        attn_output, attn_weights = attention(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
             position_ids=position_ids_for_attn,

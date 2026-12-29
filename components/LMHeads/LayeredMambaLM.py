@@ -111,6 +111,7 @@ class LMHeadModel(
         return_logits=True,
         inference_params=None,
         num_last_tokens=0,
+        projection_loss=None,
         **kwargs,
     ):
         """
@@ -133,7 +134,14 @@ class LMHeadModel(
             **kwargs,
         )
 
-        if outputs["last_hidden_state"] is not None and return_logits:
+        loss = None
+        if projection_loss is not None:
+            # Keep the projection inside the root FSDP forward while the tied
+            # embedding is gathered. Backpropagate through the same parameter.
+            head = self.backbone.embedding if self.config.input.tie_embeddings else self.lm_head
+            loss = projection_loss(outputs["last_hidden_state"], head.weight)
+            outputs["logits"] = None
+        elif outputs["last_hidden_state"] is not None and return_logits:
             logits = self.lm_head(outputs["last_hidden_state"]) #.float()
             outputs["logits"] = (
                 logits if num_last_tokens == 0 else logits[:, -num_last_tokens:]
@@ -142,7 +150,7 @@ class LMHeadModel(
             outputs["logits"] = None
 
         return CustomMambaCausalLMOutput(
-            loss=None,
+            loss=loss,
             logits=outputs["logits"],
             all_hidden_states=outputs["all_hidden_states"],
             all_transfer_matrices=outputs["all_transfer_matrices"],

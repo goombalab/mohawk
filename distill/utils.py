@@ -135,11 +135,12 @@ def load_scheduler(load_cfg):
     return torch.load(f=path, map_location="cpu")
 
 
-def setup_optimizer(model, opt_cfg):
-    # load_cfg = cfg.LoadConfig
-    # opt_cfg = cfg.OptimizerConfig
+def setup_optimizer(model, opt_cfg, matrix_shapes=None):
+    if opt_cfg.optimizer == "Muon":
+        from distill.muon import MuonAdamW
 
-    # Optimizer
+        return MuonAdamW(model, opt_cfg, matrix_shapes)
+
     optimizer_cls = getattr(torch.optim, opt_cfg.optimizer)
 
     optimizer = optimizer_cls(

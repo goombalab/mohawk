@@ -22,6 +22,12 @@ def load_teacher(cfg, on_load=None):
     if get_device().type == "cpu":
         cfg.TeacherConfig.mixed_precision = False
         cfg.TeacherConfig.model_dtype = "float32"
+    if cfg.TeacherConfig.get("attn_implementation") == "flash_attention_2":
+        from transformers.utils import is_flash_attn_2_available
+
+        if get_device().type != "cuda" or not is_flash_attn_2_available():
+            logger.info("FlashAttention-2 unavailable, using SDPA for the teacher.")
+            cfg.TeacherConfig.attn_implementation = "sdpa"
     return lazy_init(
         details_cfg=cfg.TeacherConfig,
         load_cfg=Config(model=[Config(path=cfg.TeacherConfig.dir)]),

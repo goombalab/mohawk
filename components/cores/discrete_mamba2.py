@@ -1,3 +1,5 @@
+from importlib.util import find_spec
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,16 +7,26 @@ from einops import rearrange
 
 from transformers.activations import ACT2FN
 
+# Importing the full FLA package can register unrelated Transformers models.
+_HAS_FLA = find_spec("fla") is not None
+
 try:
     from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
 except ImportError:
     causal_conv1d_fn, causal_conv1d_update = None, None
 
 try:
+    from causal_conv1d.cpp_functions import causal_conv1d_fwd_function, causal_conv1d_bwd_function
+except ImportError:
+    causal_conv1d_fwd_function = None
+
+try:
     from mamba_ssm.ops.triton.ssd_combined import mamba_chunk_scan_combined
 except ImportError:
     mamba_chunk_scan_combined = None
 
+from components._factory import compiled_pointwise
+from .attention import sequence_packing
 from .discrete_mamba2_ref import materialize_mixer
 from .discrete_mamba2_ref import ssd_minimal_discrete as ref_ssd_minimal_discrete
 from .discrete_mamba2_ref import step as ref_step
@@ -37,6 +49,98 @@ from components._repo_path import ensure_repo_root_on_path
 ensure_repo_root_on_path()
 
 from utils.init_weights import _init_weights
+
+
+def _skip_gate(y, x, skip, z, bias):
+    mixed = y + skip[:, None] * x
+    return mixed.flatten(-2) * F.silu(z + bias)
+
+
+def _fla_scan(x, A_log, B, C, cu_seqlens):
+    """Discrete SSD uses unit input gain and a scalar log decay per head."""
+    from fla.ops.simple_gla import chunk_simple_gla
+
+    shape = x.shape
+    if cu_seqlens is not None:
+        x, A_log, B, C = (v.flatten(0, 1).unsqueeze(0) for v in (x, A_log, B, C))
+    y, _ = chunk_simple_gla(
+        q=C, k=B, v=x, g=-F.softplus(A_log.float()), scale=1.0, cu_seqlens=cu_seqlens,
+    )
+    return y.reshape(shape)
+
+
+class _InputProjection(nn.Linear):
+    """Keep the logical weight shape while aligning CUDA sequence strides."""
+
+    def forward(self, input, *, keep_padding=False):
+        pad = -self.out_features % 8
+        if not pad or not input.is_cuda or input.ndim != 3:
+            return super().forward(input)
+
+        # Leave the padded stride intact for the channel-last causal convolution.
+        # Single-token decoding uses the unpadded weights without a copy.
+        weight = F.pad(self.weight, (0, 0, 0, pad))
+        bias = F.pad(self.bias, (0, pad)) if self.bias is not None else None
+        projected = F.linear(input, weight, bias)
+        return projected if keep_padding else projected[..., :self.out_features]
+
+
+class _ProjectedConv(torch.autograd.Function):
+    """Write the convolution gradient directly into the padded projection gradient."""
+
+    @staticmethod
+    def forward(ctx, projected, weight, bias, seq_idx, inner, heads, silu, split=False):
+        channels = weight.shape[0]
+        x = projected[..., :channels].transpose(1, 2)
+        ctx.save_for_backward(x, weight, bias, seq_idx)
+        ctx.width, ctx.silu = projected.size(-1), silu
+        # Depthwise channels are independent. Give FLA dense inputs directly.
+        state = (channels - inner) // 2
+        outputs = []
+        start = 0
+        for size in ((inner, state, state) if split else (channels,)):
+            sl = slice(start, start + size)
+            out = causal_conv1d_fwd_function(
+                x[:, sl], weight[sl], None if bias is None else bias[sl],
+                seq_idx, None, None, silu,
+            )
+            outputs.append(out.transpose(1, 2))
+            start += size
+        end = channels + inner
+        return *outputs, projected[..., channels:end], projected[..., end:end + heads]
+
+    @staticmethod
+    def backward(ctx, *grads):
+        *douts, dz, da = grads
+        x, weight, bias, seq_idx = ctx.saved_tensors
+        batch, channels, length = x.shape
+        grad = x.new_empty(batch, length, ctx.width)
+        weights, biases = [], []
+        start = 0
+        for dout in douts:
+            sl = slice(start, start + dout.size(-1))
+            dx = grad[..., sl].transpose(1, 2)
+            dout = dout.transpose(1, 2)
+            if dout.stride(2) != 1 and dout.stride(1) != 1:
+                dout = dout.contiguous()
+            _, dw, db, _ = causal_conv1d_bwd_function(
+                x[:, sl], weight[sl], None if bias is None else bias[sl],
+                dout, seq_idx, None, None, dx, False, ctx.silu,
+            )
+            weights.append(dw)
+            if db is not None:
+                biases.append(db)
+            start = sl.stop
+        # Only the small filter parameters need joining, never token gradients.
+        if len(douts) > 1:
+            dw = torch.cat(weights)
+            db = torch.cat(biases) if biases else None
+        end = channels + dz.size(-1)
+        grad[..., channels:end].copy_(dz)
+        grad[..., end:end + da.size(-1)].copy_(da)
+        grad[..., end + da.size(-1):].zero_()
+        return grad, dw, db, None, None, None, None, None
+
 
 class Mixer(nn.Module):
     def __init__(
@@ -87,7 +191,7 @@ class Mixer(nn.Module):
         self.factory_kwargs = {"device": device, "dtype": dtype}
 
         # Projections
-        self.in_proj = nn.Linear(
+        self.in_proj = _InputProjection(
             self.d_model,
             2 * self.d_inner + 2 * self.n_qk_heads * self.d_state + self.n_v_heads,
             bias=bias,
@@ -182,50 +286,53 @@ class Mixer(nn.Module):
                 chunk_size = self.chunk_size if state is None else seqlen
                 use_ref_impl = True
 
-        # Pad input to nearest multiple of chunklen
-        padded_len = (1 + (seqlen - 1) // chunk_size) * chunk_size
-        u = F.pad(u, (0, 0, 0, padded_len - seqlen))
-
-        seq_idx = None
-        if position_ids is not None and seqlen > 1:
-            starts = position_ids.expand(batch, -1)[:, 1:] == 0
-            if starts.any():
-                if state is not None:
-                    raise ValueError("Packed prefill with a shared inference cache is unsupported")
-                seq_idx = F.pad(starts, (1, padded_len - seqlen)).cumsum(1, dtype=torch.int32)
-
-        # Project input
-        xBCzA_log = self.in_proj(u)
-        xBC, z, A_log = torch.split(
-            xBCzA_log,
-            [
-                self.d_inner + 2 * self.n_qk_heads * self.d_state,
-                self.d_inner,
-                self.n_v_heads,
-            ],
-            dim=-1,
+        use_fla = (
+            self.training and u.is_cuda and not use_ref_impl
+            and _HAS_FLA and self.n_v_heads == self.n_qk_heads
+            # FLA's 16-bit value gradient requires even key and value widths.
+            and self.d_state % 2 == 0 and self.headdim % 2 == 0
         )
+        # FLA accepts partial chunks and uses the original document offsets.
+        padded_len = seqlen if use_fla else (1 + (seqlen - 1) // chunk_size) * chunk_size
+        if padded_len > seqlen:
+            u = F.pad(u, (0, 0, 0, padded_len - seqlen))
 
-        if state is not None:
-            # If we just take xBC[:, :, -self.d_conv :], it will error if seqlen < self.d_conv
-            # Instead F.pad will pad with zeros if seqlen < self.d_conv, and truncate otherwise.
-            xBC_t = rearrange(xBC[:, :seqlen, :], "b l d -> b d l")
-            state["conv"].copy_(
-                F.pad(xBC_t, (self.d_conv - xBC_t.shape[-1], 0))
-            )  # Update state (B D W)
+        packing = kwargs.get("packing")
+        if packing is None:
+            packing = sequence_packing(position_ids)
+        seq_idx = packing.seq_idx
+        if seq_idx is not None:
+            if state is not None:
+                raise ValueError("Packed prefill with a shared inference cache is unsupported")
+            seq_idx = seq_idx.expand(batch, -1)
+            if padded_len > seqlen:
+                seq_idx = torch.cat((seq_idx, seq_idx[:, -1:].expand(-1, padded_len - seqlen)), dim=1)
+            seq_idx = seq_idx.contiguous()
 
-        # Convolutional layer
-        xBC = self.convolutional_forward(xBC, padded_len, seq_idx)
+        channels = self.conv1d.in_channels
+        state_width = self.n_qk_heads * self.d_state
+        if (self.training and u.is_cuda and state is None and channels % 8 == 0
+                and self.activation in ("silu", "swish", "identity")
+                and causal_conv1d_fwd_function is not None and not torch.compiler.is_compiling()):
+            *parts, z, A_log = _ProjectedConv.apply(
+                self.in_proj(u, keep_padding=True), self.conv1d.weight.squeeze(1),
+                self.conv1d.bias, seq_idx, self.d_inner, self.n_v_heads, self.activation != "identity",
+                use_fla and self.d_inner % 8 == 0 and state_width % 8 == 0,
+            )
+        else:
+            xBC, z, A_log = self.in_proj(u).split((channels, self.d_inner, self.n_v_heads), dim=-1)
+            if state is not None:
+                # If we just take xBC[:, :, -self.d_conv :], it will error if seqlen < self.d_conv
+                # Instead F.pad will pad with zeros if seqlen < self.d_conv, and truncate otherwise.
+                xBC_t = rearrange(xBC[:, :seqlen, :], "b l d -> b d l")
+                state["conv"].copy_(
+                    F.pad(xBC_t, (self.d_conv - xBC_t.shape[-1], 0))
+                )  # Update state (B D W)
 
-        x, B, C = torch.split(
-            xBC,
-            [
-                self.d_inner,
-                self.n_qk_heads * self.d_state,
-                self.n_qk_heads * self.d_state,
-            ],
-            dim=-1,
-        )
+            # Convolutional layer
+            parts = (self.convolutional_forward(xBC, padded_len, seq_idx),)
+
+        x, B, C = parts if len(parts) == 3 else parts[0].split((self.d_inner, state_width, state_width), -1)
 
         x = rearrange(x, "b l (h n) -> b l h n", h=self.n_v_heads, n=self.headdim)
         B = rearrange(B, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
@@ -234,7 +341,7 @@ class Mixer(nn.Module):
         if self.rotary_emb is not None:
             x, B = self._rotate(x, B, position_ids, kwargs.get("position_embeddings"))
 
-        use_reference = use_ref_impl or not u.is_cuda or mamba_chunk_scan_combined is None
+        use_reference = use_ref_impl or not u.is_cuda or (not use_fla and mamba_chunk_scan_combined is None)
         if (use_reference or return_mixer_matrix) and self.n_v_heads != self.n_qk_heads:
             groups = self.n_v_heads // self.n_qk_heads
             B = B.repeat_interleave(groups, dim=2)
@@ -249,14 +356,22 @@ class Mixer(nn.Module):
                 ids = seq_idx[:, :seqlen]
                 outputs["transfer_matrix"].masked_fill_(ids[:, None, :, None] != ids[:, None, None, :], 0)
 
-        if use_reference:
+        if use_fla:
+            cu = packing.cu_seqlens
+            if cu is not None and packing.seq_idx.size(0) != batch:
+                # One shared position row was broadcast over the batch.
+                offsets = torch.arange(batch, device=u.device, dtype=cu.dtype) * seqlen
+                cu = F.pad((offsets[:, None] + cu[:-1]).flatten(), (0, 1), value=batch * seqlen)
+            result = _fla_scan(x, A_log, B, C, cu)
+        elif use_reference:
             result = ref_ssd_minimal_discrete(
                 X=x, A_log=-F.softplus(A_log).to(B.dtype), B=B, C=C,
                 block_len=chunk_size, seq_idx=seq_idx,
             )
         else:
+            scale = F.softplus(A_log).to(x.dtype).unsqueeze(-1)
             result = mamba_chunk_scan_combined(
-                x=x / F.softplus(A_log).to(x.dtype).unsqueeze(-1),
+                x=x / scale,
                 dt=A_log,
                 dt_softplus=True,
                 A=-torch.ones(self.n_v_heads, device=A_log.device),
@@ -274,19 +389,21 @@ class Mixer(nn.Module):
         else:
             y = result[0] if isinstance(result, tuple) else result
 
-        y = y + torch.einsum("h,blhp->blhp", self.D, x)
-
-        # Zero out the heads that are to be ignored:
-        y[:, :, getattr(self, "ignore_heads", []), :] = 0.0
-
-        y = rearrange(y, "b l h p -> b l (h p)")
-
-        # Norm and gate
-        y = (
-            self.norm(y, z)
-            if self.norm_cls in ["rms", "rmsnorm"]
-            else self.norm(y) * F.silu(z + self.z_bias)
-        )
+        ignored = getattr(self, "ignore_heads", ())
+        if isinstance(self.norm, nn.Identity) and not len(ignored):
+            gate = _skip_gate
+            if self.training and y.is_cuda and not torch.compiler.is_compiling():
+                gate = compiled_pointwise(_skip_gate)
+            y = gate(y, x, self.D, z, self.z_bias)
+        else:
+            y = y + self.D[:, None] * x
+            if len(ignored):
+                y[:, :, ignored, :] = 0.0
+            y = y.flatten(-2)
+            if self.norm_cls in ["rms", "rmsnorm"]:
+                y = self.norm(y, z)
+            else:
+                y = self.norm(y) * F.silu(z + self.z_bias)
 
         # Out proj
         out = self.out_proj(y)

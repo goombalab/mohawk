@@ -2,7 +2,15 @@ LOAD:
 - configs/distillation.yaml
 - configs/Llama/1B/hybrid/retrieval.yaml
 - configs/data/fineweb_finemath.yaml
+OptimizerConfig:
+  optimizer: Muon
+TrainConfig:
+  attn_implementation: sdpa
+TrainDataConfig:
+  TorchDataLoader: {num_workers: 1}
 TeacherConfig:
+  fuse_decoder: true
+  attn_implementation: flash_attention_2
   dir: meta-llama/Llama-3.2-1B-Instruct
 DistillConfig:
   name: retrieval-llama
@@ -11,16 +19,29 @@ Stages:
 - DistillConfig:
     type: hidden_state_alignment
     mixer_only: true
+  TeacherConfig:
+    wrapper_type: ddp
+  TrainDataConfig:
+    TorchDataLoader: {batch_size: 32}
   TrainConfig:
+    sharding_strategy: SHARD_GRAD_OP
+    replicate_frozen_embedding: true
+    activation_checkpointing: false
     n_tokens: 5000000000
     effective_batch_size: 128
   OptimizerConfig:
     lr: 0.0001
+    muon: {lr: 0.001}
     optimize_weights: {white_list: [".mixer1."]}
 - DistillConfig:
     type: knowledge_distillation
+    logit_chunk_size: 8192
+  TrainDataConfig:
+    TorchDataLoader: {batch_size: 16}
   TrainConfig:
+    activation_checkpointing: false
     n_tokens: 7000000000
     effective_batch_size: 128
   OptimizerConfig:
     lr: 1.0e-05
+    muon: {lr: 0.0001}

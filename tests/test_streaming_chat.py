@@ -1,7 +1,6 @@
 """Chat formatting, response masks and document boundaries."""
 from itertools import islice
 
-import datasets
 import pytest
 import torch
 from transformers import AutoTokenizer
@@ -108,12 +107,11 @@ def test_token_override_rejects_nested_chat_mask():
         token_file_config(cfg, "tokens.pt")
 
 
-def test_unpacked_chat_collation_and_masked_perplexity(chat_tokenizer, monkeypatch):
+def test_unpacked_chat_collation_and_masked_perplexity(chat_tokenizer, monkeypatch, hf_rows):
     from types import SimpleNamespace
     from evals import eval_ppl
 
-    rows = datasets.Dataset.from_dict({"instruction": ["one", "one"], "output": ["two", "two three"]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows})
+    hf_rows({"instruction": ["one", "one"], "output": ["two", "two three"]})
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *args, **kwargs: chat_tokenizer)
     cfg = Config(loaders=["HFDataset", "Tokenize", "TorchDataLoader"], HFDataset=Config(path="local"),
                  Tokenize=Config(tokenizer="fixture", collate_type="instruction", max_seq_len=8,
@@ -182,11 +180,10 @@ def test_padding_keeps_prebatched_chat_rows(chat_tokenizer):
 
 @pytest.mark.parametrize("inner,outer", [(1, 1), (1, 2), (3, 2)])
 @pytest.mark.parametrize("kind", ["instruction", "preference"])
-def test_response_fields_batch_once_with_explicit_masks(instruction_stream, monkeypatch, chat_tokenizer,
+def test_response_fields_batch_once_with_explicit_masks(instruction_stream, hf_rows, chat_tokenizer,
                                                         kind, inner, outer):
-    rows = datasets.Dataset.from_dict(dict(instruction=["one", "two three"], output=["two", "one two"],
-                                           rejected=["three one", "one"]))
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset()})
+    hf_rows(dict(instruction=["one", "two three"], output=["two", "one two"],
+                                           rejected=["three one", "one"]), shards=1)
     chat_tokenizer.pad_token = chat_tokenizer.eos_token
     cfg = instruction_stream
     cfg.Tokenize = Config(tokenizer="fixture", collate_type=kind, return_dict=True, batch_size=inner)
@@ -250,6 +247,23 @@ def test_packer_preserves_replies_despite_short_limits(instruction_stream, chat_
     assert sum(int(assistant_targets(b).sum()) for b in batches) == expected
 
 
+def packed_replies(packs, length):
+    from distill.distill_steps.knowledge_distillation import append_boundary_target
+
+    replies, consumed = [], 0
+    for pack in packs:
+        batch = {k: v[None] for k, v in pack.items()}
+        assert batch["input_ids"].size(1) == length
+        consumed += int(batch["attention_mask"].sum())
+        shifted = batch["input_ids"][:, 1:]
+        boundary = batch["next_assistant_token"]
+        labels = append_boundary_target(shifted, boundary, batch)
+        if batch["attention_mask"].all():
+            torch.testing.assert_close(labels, torch.cat((shifted, boundary[:, None]), dim=1))
+        replies.extend(labels[assistant_targets(batch)].tolist())
+    return replies, consumed
+
+
 @pytest.mark.parametrize("continuous", [True, False])
 @pytest.mark.parametrize("length", [2, 4, 5, 6])
 def test_packed_reply_targets_survive_boundaries(chat_tokenizer, continuous, length):
@@ -257,17 +271,13 @@ def test_packed_reply_targets_survive_boundaries(chat_tokenizer, continuous, len
     rows = [{"instruction": "one", "output": "two three"}] * 4
     loader = TokenizedDataLoader(rows, chat_tokenizer, "instruction", continuous=continuous,
                                  assistant_only_loss=True)
-    replies = []
-    for pack in PackingDataLoader(loader, max_seq_len=length, continuous=continuous):
-        batch = {k: v[None] for k, v in pack.items()}
-        labels = torch.cat((batch["input_ids"][:, 1:], batch["next_assistant_token"][:, None]), dim=1)
-        replies.extend(labels[assistant_targets(batch)].tolist())
+    packs = PackingDataLoader(loader, max_seq_len=length, continuous=continuous)
+    replies, _ = packed_replies(packs, length)
     assert replies == [10, 11] * 4
 
 
 @pytest.mark.parametrize("length", [4, 5, 7])
 def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
-    from distill.distill_steps.knowledge_distillation import append_boundary_target
     from distill.utils import configure_schedule
 
     rows = [{"instruction": "one", "output": "one two three"}] * 10
@@ -276,13 +286,7 @@ def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
     configure_schedule(train, 1, length)
     loader = PackingDataLoader(Repeat(stream), max_seq_len=length, continuous=True,
                                epoch_tokens=80, epochs=4, num_batches=train.steps)
-    replies, consumed = [], 0
-    for pack in islice(loader, train.steps):
-        batch = {k: v[None] for k, v in pack.items()}
-        assert batch["input_ids"].size(1) == length
-        consumed += int(batch["attention_mask"].sum())
-        labels = append_boundary_target(batch["input_ids"][:, 1:], batch["next_assistant_token"], batch)
-        replies.extend(labels[assistant_targets(batch)].tolist())
+    replies, consumed = packed_replies(islice(loader, train.steps), length)
     assert consumed == 320
     assert replies == [9, 10, 11] * 40
 

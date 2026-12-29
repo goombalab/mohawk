@@ -85,6 +85,7 @@ class Block(nn.Module):
             hidden_states,
             position_ids=position_ids,
             position_embeddings=position_embeddings,
+            packing=kwargs.get("packing"),
             return_mixer_matrix=return_mixer_matrix,
             inference_params=inference_params,
         )

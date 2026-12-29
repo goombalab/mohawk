@@ -1,24 +1,40 @@
-from components.cores.attention import teacher_options
+from importlib.util import find_spec
 from typing import Dict, List
 
 import torch
 import torch.distributed as dist
 
+from components.cores.attention import sequence_packing, teacher_options
 from training_wrapper import BaseTrainingWrapper
 from utils.config import Config
 from utils.distributed import get_device
 from distill.utils import phase_complete, phase_end
 
 
-@torch.jit.script
+_HAS_TRITON = find_spec("triton") is not None
+
+
 def cross_entropy(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
     temperature: float,
 ) -> torch.Tensor:
-    """
-    Cross-entropy loss.
-    """
+    """Keep the teacher distribution at unit temperature, as in the original loss."""
+    if (
+        student_logits.is_cuda and torch.version.cuda is not None and _HAS_TRITON
+        and student_logits.ndim == 2 and student_logits.numel()
+        and student_logits.shape == teacher_logits.shape
+        and student_logits.device == teacher_logits.device
+        and student_logits.is_contiguous() and teacher_logits.is_contiguous()
+        and student_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and teacher_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and not teacher_logits.requires_grad
+    ):
+        from .soft_target import SoftTargetLoss
+
+        scaled = student_logits if temperature == 1.0 else student_logits / temperature
+        return SoftTargetLoss.apply(scaled, teacher_logits).mean()
+
     return torch.nn.functional.cross_entropy(
         input=(student_logits / temperature).float(),
         target=teacher_logits.float().softmax(dim=-1),
@@ -142,6 +158,32 @@ def assistant_microbatches(iterator, train, wrapper):
     raise ValueError("No assistant targets found within max_empty_updates")
 
 
+def _projected_loss(student, teacher, tokens, positions, packing, chunk_size):
+    from .soft_target import ProjectedSoftTargetLoss
+
+    # Capture only the final normalized states. The teacher root can reshard
+    # its tied vocabulary weight as soon as its forward returns.
+    captured = []
+
+    def capture(module, args, output):
+        captured.append((output.flatten(0, 1), teacher.module.lm_head.weight.detach().clone()))
+
+    with torch.no_grad(), teacher.module.model.norm.register_forward_hook(capture):
+        teacher(input_ids=tokens, use_cache=False, logits_to_keep=1,
+                **teacher_options(teacher, positions, packing))
+    (target, teacher_weight), = captured
+
+    def project(hidden, weight):
+        # Unlike FSDP, DDP and single-GPU AMP keep the embedding in FP32.
+        # Match linear's autocast before saving operands for backward.
+        if torch.is_autocast_enabled():
+            dtype = torch.get_autocast_dtype("cuda")
+            hidden, weight = hidden.to(dtype), weight.to(dtype)
+        return ProjectedSoftTargetLoss.apply(hidden.flatten(0, 1), weight, target, teacher_weight, chunk_size)
+
+    return student(input_ids=tokens, position_ids=positions, packing=packing, projection_loss=project).loss
+
+
 def logit_loss(batch, student_wrapper, teacher_wrapper, cfg, temperature=1.0):
     device = get_device()
     input_ids = batch["input_ids"].to(device)
@@ -151,26 +193,37 @@ def logit_loss(batch, student_wrapper, teacher_wrapper, cfg, temperature=1.0):
     else:
         position_ids = None
         
+    packing = sequence_packing(position_ids)
+    student_wrapper.module.forward_fn = "_forward"
+    chunk = getattr(cfg, "DistillConfig", {}).get("logit_chunk_size", 0)
+    if not isinstance(chunk, int) or chunk < 0:
+        raise ValueError("logit_chunk_size must be a nonnegative integer")
+    masked = "assistant_masks" in batch or ("attention_mask" in batch and not batch["attention_mask"].all())
+    if (chunk and not masked and input_ids.is_cuda and _HAS_TRITON and temperature == 1
+            and cfg.ComponentsConfig.input.get("tie_embeddings")
+            and cfg.TeacherConfig.get("fuse_decoder") and teacher_wrapper.module.lm_head.bias is None):
+        return _projected_loss(student_wrapper, teacher_wrapper, input_ids, position_ids, packing, chunk)
+
     # Teacher forward pass
     with torch.no_grad():
         teacher_logits = teacher_wrapper(
             input_ids=input_ids,
-            **teacher_options(teacher_wrapper, position_ids),
+            **teacher_options(teacher_wrapper, position_ids, packing),
             output_hidden_states=False,
             output_attentions=False,
             use_cache=False,
             ).logits.view(-1, vocab_size)
 
     # Student forward pass
-    student_wrapper.module.forward_fn = "_forward"
     student_logits = student_wrapper(
         input_ids=input_ids,
         position_ids=position_ids,
+        packing=packing,
         return_hidden_states=False,
         return_mixer_matrix=False,
         ).logits.view(-1, vocab_size)
 
-    if "assistant_masks" in batch or ("attention_mask" in batch and not batch["attention_mask"].all()):
+    if masked:
         targets = assistant_targets(batch) if "assistant_masks" in batch else batch["attention_mask"].bool()
         # Gather before the FP32 softmax and keep an empty rank in the backward graph.
         if targets.size(1) < input_ids.size(1):

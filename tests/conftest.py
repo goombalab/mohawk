@@ -3,13 +3,12 @@ import pytest
 
 
 @pytest.fixture
-def offline(monkeypatch):
+def offline_env(monkeypatch):
     import torch
 
     monkeypatch.setenv("MOHAWK_ALLOW_CPU_TRAINING", "1")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     threads = torch.get_num_threads()
     with torch.random.fork_rng(devices=[]):
         torch.set_num_threads(1)
@@ -18,6 +17,12 @@ def offline(monkeypatch):
             yield
         finally:
             torch.set_num_threads(threads)
+
+
+@pytest.fixture
+def offline(offline_env, monkeypatch):
+    """Run offline CPU tests without masking CUDA in device-specific tests."""
+    monkeypatch.setattr("torch.cuda.is_available", lambda: False)
 
 
 @pytest.fixture
@@ -74,12 +79,26 @@ def streams(monkeypatch):
 
 
 @pytest.fixture
-def sharded_stream(monkeypatch, streams):
+def hf_rows(monkeypatch):
+    """Serve a fresh iterable for each load, or a map-style dataset without shards."""
     import datasets
+
+    def install(columns, *, shards=None):
+        rows = datasets.Dataset.from_dict(columns)
+
+        def load(**kwargs):
+            return {"train": rows.to_iterable_dataset(num_shards=shards) if shards else rows}
+
+        monkeypatch.setattr(datasets, "load_dataset", load)
+
+    return install
+
+
+@pytest.fixture
+def sharded_stream(streams, hf_rows):
     from utils.config import load_config
 
-    rows = datasets.Dataset.from_dict({"text": [str(i) for i in range(1, 101)]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset(num_shards=2)})
+    hf_rows({"text": [str(i) for i in range(1, 101)]}, shards=2)
     data = load_config("configs/data/c4_packed.yaml", {"TeacherConfig.dir": "test"}).TrainDataConfig
     data.HFDataset.shuffle_buffer_size = 0
     data.PackingDataLoader.max_seq_len = 4
@@ -107,16 +126,14 @@ def chat_tokenizer():
 
 
 @pytest.fixture
-def instruction_stream(monkeypatch, chat_tokenizer):
-    import datasets
+def instruction_stream(monkeypatch, chat_tokenizer, hf_rows):
     from transformers import AutoTokenizer
     from utils.config import Config
 
-    rows = datasets.Dataset.from_dict(dict(
+    hf_rows(dict(
         instruction=["one"] * 18, output=["one", "two three", "three", "two", "one two three", "one"] * 3,
         score=[1, 2, 3] * 6,
-    ))
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset(num_shards=3)})
+    ), shards=3)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
     return Config(loaders=["HFDataset", "Tokenize"],
                   HFDataset=Config(path="local", streaming=True, shuffle_buffer_size=0),

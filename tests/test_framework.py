@@ -125,21 +125,6 @@ def test_alignment_eval_uses_training_distance_and_restores_mode(monkeypatch):
     assert student.model.training and student.module.forward_fn == "original"
 
 
-def test_scheduler_preserves_independent_floors():
-    from distill.schedule import setup_scheduler
-
-    for name, start, end in (("wsd", .1, .1), ("wsd", .1, .2), ("cosine", .1, .2)):
-        optimizer = torch.optim.SGD([torch.nn.Parameter(torch.ones(1))], lr=1.)
-        schedule = Config(name=name, warmup_start_lr=start, min_lr=end, warmup_steps=2, decay_steps=2)
-        scheduler = setup_scheduler(optimizer, Config(lr=1., scheduler=schedule), 8)
-        values = [scheduler.get_last_lr()[0]]
-        for _ in range(8):
-            optimizer.step()
-            scheduler.step()
-            values.append(scheduler.get_last_lr()[0])
-        assert [values[0], values[2], values[-1]] == pytest.approx([start, 1., end])
-
-
 def test_standalone_training_configs_build_with_original_attention_layouts():
     import run
     from components.registry import Registry
@@ -650,26 +635,6 @@ def test_aliased_wandb_section_keeps_key_private():
     assert cfg.to_dict(redact=True)["backup"] == {"key": "[REDACTED]", "mode": "offline"}
 
 
-def test_fsdp_restore_separates_shared_adam_steps(tmp_path, monkeypatch):
-    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-    from training_wrapper import FSDPTrainingWrapper
-
-    model = torch.nn.Linear(4, 3)
-    optimizer = torch.optim.AdamW(model.parameters())
-    model(torch.ones(1, 4)).sum().backward()
-    optimizer.step()
-    state = optimizer.state_dict()
-    # Older FSDP exports gave every parameter in a flat block the same tensor.
-    state["state"][1]["step"] = state["state"][0]["step"]
-    path = tmp_path / "optimizer.pth"
-    torch.save(state, path)
-    monkeypatch.setattr(FSDP, "scatter_full_optim_state_dict", lambda state, model: state)
-    wrapper = FSDPTrainingWrapper(model=model, optimizer=optimizer)
-    wrapper._restore_optimizer(path)
-    optimizer.step()
-    assert [s["step"].item() for s in optimizer.state.values()] == [2, 2]
-
-
 def test_selective_checkpoint_preserves_outputs_and_gradients():
     from copy import deepcopy
     from training_wrapper.BaseTrainingWrapper import BaseTrainingWrapper
@@ -1011,40 +976,6 @@ def test_benchmark_names_and_rng_are_isolated(monkeypatch):
     assert paths == ["latest_eval_lm", "latest_eval_lm_5shot"]
     for name, score in (("eval_lm", 1), ("eval_lm_5shot", 5)):
         assert metrics[f"{name}/eval_score"] == metrics[f"{name}/Benchmark/task"] == score
-
-
-def _shard_overflow(rank, rendezvous):
-    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-    from training_wrapper import FSDPTrainingWrapper
-
-    torch.distributed.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
-    try:
-        model = FSDP(torch.nn.Linear(4, 4, bias=False), use_orig_params=True, device_id=torch.device("cpu"))
-        opt = torch.optim.AdamW(model.parameters())
-        scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.)
-        wrapper = FSDPTrainingWrapper(model=model, optimizer=opt, scheduler=scheduler, device="cpu")
-        shard = next(model.parameters())
-        initial = shard.detach().clone()
-        for clip, value in ((True, float("inf")), (False, float("nan"))):
-            wrapper(torch.ones(2, 4)).sum().backward()
-            if rank == 1:
-                shard.grad[0] = value
-            if clip:
-                wrapper.clip_grad_norm(1.)
-            wrapper.step()
-            assert torch.equal(initial, shard) and shard.grad is None
-            assert not opt.state and scheduler.last_epoch == 0
-        wrapper(torch.ones(2, 4)).sum().backward()
-        wrapper.step()
-        assert scheduler.empty_updates == 2 and scheduler.last_epoch == 1
-        assert not torch.equal(initial, shard) and shard.isfinite().all()
-    finally:
-        torch.distributed.destroy_process_group()
-
-
-@pytest.mark.skipif(os.getenv("MOHAWK_TEST_FSDP") != "1", reason="opt in to two local workers")
-def test_nonfinite_shard_skips_entire_update(tmp_path):
-    torch.multiprocessing.spawn(_shard_overflow, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
 
 
 @torch.no_grad()

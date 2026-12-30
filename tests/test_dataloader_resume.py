@@ -68,6 +68,30 @@ def test_token_cursor_restores_prefetched_batches(tmp_path, workers):
         assert state["cursor"] == 19
 
 
+def test_multiworker_synthetic_source_checkpoint_resume():
+    class Tokenizer:
+        special_tokens_map = {"pad_token": "pad"}
+
+        def __call__(self, texts, **kwargs):
+            assert "Memorize the following dictionary" in texts[0]
+            return {"input_ids": torch.tensor([[sum(texts[0].encode()), len(texts[0])]])}
+
+    cfg = load_config("configs/data/kv_retrieval.yaml", resolve=False).TrainDataConfig
+    cfg.Tokenize.tokenizer = Tokenizer()
+    cfg.KVRetrieval.num_pairs = 2
+    cfg.loaders.append("TorchDataLoader")
+    cfg.TorchDataLoader = Config(num_workers=2)
+    loader = setup_dataloader(cfg)
+    batches = iter(loader)
+    next(batches)
+    state = loader.state_dict()
+    expected = list(islice(batches, 4))
+    assert len({tuple(batch["input_ids"].flatten().tolist()) for batch in expected}) > 1
+    resumed = setup_dataloader(cfg)
+    resumed.load_state_dict(state)
+    torch.testing.assert_close(list(islice(resumed, 4)), expected)
+
+
 @pytest.mark.parametrize("name", ["fineweb_edu_4plus", "fineweb_finemath", "hermes_packed"])
 def test_packed_resume_preserves_buffer_and_mixture_position(name, streams):
     data = load_config(f"configs/data/{name}.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig

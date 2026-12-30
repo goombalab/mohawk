@@ -1,4 +1,4 @@
-"""Chat formatting, response masks and document boundaries."""
+"""Tokenization, padding, response masks and packed document boundaries."""
 from itertools import islice
 
 import pytest
@@ -8,7 +8,7 @@ from transformers import AutoTokenizer
 from dataloaders import Batches, PackingDataLoader, Repeat, RoundRobinLoader, TokenizedDataLoader, pad, setup_dataloader
 from dataloaders.collators import setup_collate_fn
 from distill.targets import assistant_targets
-from utils.config import Config, load_config
+from utils.config import Config
 
 
 @pytest.mark.parametrize("continuous", [False, True])
@@ -96,17 +96,6 @@ def test_token_shared_by_user_and_reply_is_excluded(chat_tokenizer):
     assert batch["assistant_masks"].tolist() == [[False, False, True]]
 
 
-def test_token_override_rejects_nested_chat_mask():
-    from dataloaders import token_file_config
-
-    cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False).TrainDataConfig
-    for child in cfg.RoundRobinLoader.train_data_configs:
-        child.TrainDataConfig.Tokenize.collate_type = "conversation"
-        child.TrainDataConfig.Tokenize.assistant_only_loss = True
-    with pytest.raises(ValueError, match="assistant_only_loss"):
-        token_file_config(cfg, "tokens.pt")
-
-
 def test_unpacked_chat_collation_and_masked_perplexity(chat_tokenizer, monkeypatch, hf_rows):
     from types import SimpleNamespace
     from evals import eval_ppl
@@ -135,6 +124,24 @@ def test_unpacked_chat_collation_and_masked_perplexity(chat_tokenizer, monkeypat
         result = evaluator(eval_ppl.HfEvalWrapper(Model()))
         assert result["accuracy"] == 1
         assert result["perplexity"] == pytest.approx(1)
+
+
+def test_legacy_packing_and_batched_tokenization():
+    class Tokenizer:
+        name_or_path = "local"
+        special_tokens_map = {"pad_token": "pad"}
+        bos_token_id, pad_token_id, eos_token_id = 1, 0, 2
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": torch.tensor([[int(s), 0] for s in texts])}
+
+    tokens = TokenizedDataLoader([{"text": str(i)} for i in range(3, 6)], Tokenizer(), "text")
+    packed = next(iter(PackingDataLoader(tokens, max_seq_len=5)))
+    assert packed["input_ids"].tolist() == [1, 3, 1, 4, 1]
+    assert packed["position_ids"].tolist() == [0, 1, 0, 1, 0]
+    assert packed["attention_mask"].tolist() == [1] * 5
+    batches = TokenizedDataLoader(tokens.iterable, tokens.tokenizer, "text", batch_size=2, drop_last=True)
+    assert [b.tolist() for b in batches] == [[[3, 0], [4, 0]]]
 
 
 @pytest.mark.parametrize("padding", [False, True])
@@ -289,37 +296,6 @@ def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
     replies, consumed = packed_replies(islice(loader, train.steps), length)
     assert consumed == 320
     assert replies == [9, 10, 11] * 40
-
-
-@pytest.mark.parametrize("workers", [0, 2])
-def test_exact_epochs_rotate_worker_remainders(instruction_stream, workers):
-    source = Repeat(setup_dataloader(instruction_stream))
-    packed = PackingDataLoader(source, continuous=True, max_seq_len=6, epoch_tokens=15, epochs=4, num_batches=10)
-    loader = Batches(packed, num_workers=workers)
-    batches = list(islice(loader, 10))
-    assert sum(int(b["attention_mask"].sum()) for b in batches) == 60
-
-
-@pytest.mark.parametrize("padded", [True, False])
-def test_exact_unpacked_token_budget_uses_isolated_packs(instruction_stream, padded):
-    from dataloaders import configure_epochs
-
-    cfg = instruction_stream
-    cfg.loaders.append("CycleDataLoader")
-    cfg.CycleDataLoader = Config()
-    if padded:
-        cfg.loaders.append("PaddingDataLoader")
-        cfg.PaddingDataLoader = Config(max_seq_len=8)
-    else:
-        cfg.Tokenize.max_seq_len = 8
-    cfg.loaders.append("TorchDataLoader")
-    cfg.TorchDataLoader = Config(batch_size=1)
-    train = Config(epochs=2, n_tokens=24, accumulation_steps=1, steps=3, exact_epochs=True)
-    configure_epochs(cfg, train, 1)
-    batches = list(islice(setup_dataloader(cfg), 3))
-    assert sum(int(batch["attention_mask"].sum()) for batch in batches) == 24
-    assert batches[0]["position_ids"][0, 6] == 0
-    assert batches[1]["position_ids"][0, 4] == 0
 
 
 def test_dpo_preserves_shared_history_and_scores_only_final_reply(chat_tokenizer):

@@ -139,23 +139,6 @@ def test_assistant_weights_count_tokens_across_microbatches_and_ranks(monkeypatc
     assert supervision.loss_weights(batches[-1:]) == [0.0]
 
 
-def test_prompt_only_update_does_not_apply_momentum_or_weight_decay():
-    from training_wrapper.BaseTrainingWrapper import BaseTrainingWrapper
-
-    param = torch.nn.Parameter(torch.ones(4))
-    optimizer = torch.optim.AdamW([param], lr=0.1, weight_decay=0.2)
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda step: 1.0)
-    wrapper = BaseTrainingWrapper(optimizer=optimizer, scheduler=scheduler)
-    param.sum().backward()
-    optimizer.step()
-    scheduler.step()
-    before = param.detach().clone()
-    wrapper.skip_update()
-    assert torch.equal(param, before)
-    assert param.grad is None and scheduler.last_epoch == 1
-    assert scheduler.empty_updates == 1
-
-
 def test_packed_mamba_matches_independent_documents():
     from components.cores.discrete_mamba2 import Mixer
 

@@ -12,7 +12,3 @@ LoadConfig:
     - null
     - path: <path-to-checkpoint>  # Replace with your checkpoint path
       strict: false
-  optimizer:
-    - null
-    - path: null
-      strict: false

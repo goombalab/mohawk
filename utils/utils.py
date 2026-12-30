@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import random
 import os
 
@@ -9,6 +10,20 @@ import time
 from huggingface_hub.utils import HfHubHTTPError
 import requests
 from utils.logging import logger
+
+@contextmanager
+def preserve_rng():
+    """Prevent evaluation libraries from reseeding the training process."""
+    python_state = random.getstate()
+    numpy_state = numpy.random.get_state()
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=devices):
+        try:
+            yield
+        finally:
+            random.setstate(python_state)
+            numpy.random.set_state(numpy_state)
+
 
 def set_seed(seed):
     torch.manual_seed(seed)

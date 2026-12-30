@@ -3,7 +3,6 @@ from copy import deepcopy
 from io import BytesIO
 from itertools import islice
 
-import datasets
 import pytest
 import torch
 from transformers import AutoTokenizer
@@ -12,27 +11,48 @@ from dataloaders import Batches, HFDataset, PackingDataLoader, Repeat, setup_dat
 from utils.config import Config, load_config
 
 
+def restore(loader, make):
+    buffer = BytesIO()
+    torch.save(loader.state_dict(), buffer)
+    buffer.seek(0)
+    state = torch.load(buffer, weights_only=True)
+    restored = make()
+    restored.load_state_dict(state)
+    return restored, state
+
+
 def check_replay(cfg, before, after=None, *, resume_cfg=None):
     """Compare every field after a serialized checkpoint with uninterrupted iteration."""
     loader = setup_dataloader(cfg)
     stream = iter(loader)
     prefix = list(islice(stream, before))
     assert len(prefix) == before
-    buffer = BytesIO()
-    torch.save(loader.state_dict(), buffer)
+    restored, state = restore(loader, lambda: setup_dataloader(cfg if resume_cfg is None else resume_cfg))
     expected = list(islice(stream, after))
     stream.close()
     if after is not None:
         assert len(expected) == after
-    buffer.seek(0)
-    state = torch.load(buffer, weights_only=True)
-    restored = setup_dataloader(cfg if resume_cfg is None else resume_cfg)
-    restored.load_state_dict(state)
     stream = iter(restored)
     actual = list(islice(stream, after))
     stream.close()
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     return prefix, actual, state
+
+
+@pytest.mark.parametrize("padded", [True, False])
+def test_plain_text_tokenizer_batches_keep_individual_rows(instruction_stream, hf_rows, padded):
+    hf_rows({"text": ["one", "two three", "one two three", "three"]}, shards=1)
+    cfg = instruction_stream
+    cfg.Tokenize = Config(tokenizer="fixture", collate_type="text", batch_size=3)
+    if padded:
+        cfg.loaders.append("PaddingDataLoader")
+        cfg.PaddingDataLoader = Config(max_seq_len=4)
+    cfg.loaders.append("TorchDataLoader")
+    cfg.TorchDataLoader = Config(batch_size=2)
+    (first,), (second,), _ = check_replay(cfg, 1, 1)
+    assert first["input_ids"].shape == (2, 4 if padded else 2)
+    assert first["attention_mask"].sum(1).tolist() == [1, 2]
+    assert second["attention_mask"].sum(1).tolist() == [3, 1]
 
 
 @pytest.mark.parametrize("workers", [0, 2])
@@ -46,6 +66,30 @@ def test_token_cursor_restores_prefetched_batches(tmp_path, workers):
     assert "consumed_batches" not in state
     if not workers:
         assert state["cursor"] == 19
+
+
+def test_multiworker_synthetic_source_checkpoint_resume():
+    class Tokenizer:
+        special_tokens_map = {"pad_token": "pad"}
+
+        def __call__(self, texts, **kwargs):
+            assert "Memorize the following dictionary" in texts[0]
+            return {"input_ids": torch.tensor([[sum(texts[0].encode()), len(texts[0])]])}
+
+    cfg = load_config("configs/data/kv_retrieval.yaml", resolve=False).TrainDataConfig
+    cfg.Tokenize.tokenizer = Tokenizer()
+    cfg.KVRetrieval.num_pairs = 2
+    cfg.loaders.append("TorchDataLoader")
+    cfg.TorchDataLoader = Config(num_workers=2)
+    loader = setup_dataloader(cfg)
+    batches = iter(loader)
+    next(batches)
+    state = loader.state_dict()
+    expected = list(islice(batches, 4))
+    assert len({tuple(batch["input_ids"].flatten().tolist()) for batch in expected}) > 1
+    resumed = setup_dataloader(cfg)
+    resumed.load_state_dict(state)
+    torch.testing.assert_close(list(islice(resumed, 4)), expected)
 
 
 @pytest.mark.parametrize("name", ["fineweb_edu_4plus", "fineweb_finemath", "hermes_packed"])
@@ -98,6 +142,8 @@ def test_previous_packed_checkpoint_replays_without_retokenizing(sharded_stream,
     it = iter(source)
     next(it)
     state = source.state_dict()
+    state.pop("schedule")
+    state["source"].pop("layout")
     assert set(state) == {"source", "pending", "remaining", "skip"}
     assert set(state["source"]) == {"path", "name", "split", "index", "buffer_size"}
     expected = next(it)
@@ -117,9 +163,8 @@ def test_previous_packed_checkpoint_replays_without_retokenizing(sharded_stream,
 
 
 @pytest.mark.parametrize("workers", [0, 2])
-def test_native_stream_resume_then_restart(tmp_path, monkeypatch, workers):
-    rows = datasets.Dataset.from_dict({"text": [str(i) for i in range(64)]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset(num_shards=2)})
+def test_native_stream_resume_then_restart(hf_rows, workers):
+    hf_rows({"text": [str(i) for i in range(64)]}, shards=2)
 
     def loader():
         stream = HFDataset("test", streaming=True, shuffle_buffer_size=0)
@@ -128,21 +173,16 @@ def test_native_stream_resume_then_restart(tmp_path, monkeypatch, workers):
     first = loader()
     it = iter(first)
     list(islice(it, 3))
-    path = tmp_path / "state.pt"
-    state = first.state_dict()
+    resumed, state = restore(first, loader)
     if not workers:
         assert "dataset" in state
-    torch.save(state, path)
-    resumed = loader()
-    resumed.load_state_dict(torch.load(path, weights_only=True))
     assert list(resumed) == list(it)
     assert list(resumed) == list(loader())
 
 
 @pytest.mark.parametrize("skip", [0, 2])
-def test_filtered_native_resume_across_shards(tmp_path, monkeypatch, skip):
-    rows = datasets.Dataset.from_dict({"id": list(range(15)), "score": [1, 2, 3] * 5})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset(num_shards=3)})
+def test_filtered_native_resume_across_shards(hf_rows, skip):
+    hf_rows({"id": list(range(15)), "score": [1, 2, 3] * 5}, shards=3)
 
     def stream():
         return HFDataset("local", streaming=True, min_score=2, skip_samples=skip, shuffle_buffer_size=0)
@@ -151,9 +191,7 @@ def test_filtered_native_resume_across_shards(tmp_path, monkeypatch, skip):
         original = stream()
         it = iter(original)
         list(islice(it, count))
-        torch.save(original.state_dict(), tmp_path / "cursor")
-        resumed = stream()
-        resumed.load_state_dict(torch.load(tmp_path / "cursor", weights_only=True))
+        resumed, _ = restore(original, stream)
         assert list(resumed) == list(it)
 
 
@@ -212,9 +250,8 @@ def test_legacy_aggregation_drains_checkpoint_without_read_ahead():
 
 
 @pytest.fixture
-def reply_source(monkeypatch):
-    rows = datasets.Dataset.from_dict({"instruction": ["one"] * 4, "response": ["two three"] * 4})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows})
+def reply_source(hf_rows):
+    hf_rows({"instruction": ["one"] * 4, "response": ["two three"] * 4})
     return lambda: HFDataset("local", shuffle_buffer_size=0)
 
 
@@ -236,10 +273,8 @@ def test_assistant_only_packing_and_replay(chat_tokenizer, continuous, reply_sou
         assert first["assistant_masks"].nonzero().flatten().tolist() == [5, 6]
         return
     assert not first["assistant_masks"].any()
-    state = packed.state_dict()
+    restored, state = restore(packed, lambda: PackingDataLoader(tokens(), max_seq_len=length, continuous=True))
     assert state["pending_mask"].tolist() == [False, True, True, False]
-    restored = PackingDataLoader(tokens(), max_seq_len=length, continuous=True)
-    restored.load_state_dict(state)
     expected = list(it)
     assert expected[0]["assistant_masks"].tolist() == [False, True, True]
     torch.testing.assert_close(list(restored), expected)
@@ -256,9 +291,7 @@ def test_legacy_packed_chat_resume_validates_mask_and_carries_overflow(chat_toke
     original = loader(True)
     it = iter(original)
     next(it)
-    state = original.state_dict()
-    restored = loader(True)
-    restored.load_state_dict(state)
+    restored, state = restore(original, lambda: loader(True))
     torch.testing.assert_close(list(restored), list(it))
     with pytest.raises(ValueError, match="assistant_only_loss"):
         loader(False).load_state_dict(state)
@@ -284,13 +317,12 @@ def test_legacy_tokenizer_cursor_with_queued_packer_rows(instruction_stream):
 
 
 @pytest.mark.parametrize("workers,filtered", [(2, False), (0, True), (2, True)])
-def test_hermes_mask_and_epoch_replay(chat_tokenizer, monkeypatch, workers, filtered):
-    rows = datasets.Dataset.from_dict({
+def test_hermes_mask_and_epoch_replay(chat_tokenizer, monkeypatch, hf_rows, workers, filtered):
+    hf_rows({
         "messages": [[{"role": "user", "content": "same"}, {"role": "assistant", "content": reply}]
                      for reply in ["one", "two three"] * 24],
         "score": [1, 2, 3] * 16,
-    })
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset(num_shards=4)})
+    }, shards=4)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
     cfg = load_config("configs/data/hermes_packed.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig
     cfg.Tokenize.assistant_only_loss = True
@@ -364,7 +396,7 @@ def test_resume_drains_pending_rows_when_tokenizer_batch_size_changes(instructio
     (False, True, False), (True, True, False), (True, False, True), (True, True, True),
 ])
 def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed, masked, outer):
-    from distill.distill_steps.knowledge_distillation import assistant_targets
+    from distill.targets import assistant_targets
 
     cfg = instruction_stream
     cfg.Tokenize.assistant_only_loss = masked
@@ -435,3 +467,34 @@ def test_incompatible_shuffle_checkpoint_rejected(sharded_stream):
     source = HFDataset(**sharded_stream.HFDataset)
     with pytest.raises(ValueError, match="window-shuffled"):
         source.load_state_dict(dict(source.state_dict(), window=None))
+
+
+def test_resume_checks_source_and_layout(tmp_path, sharded_stream):
+    from dataloaders.sources import TokenFile
+
+    path = tmp_path / "ids.pt"
+    torch.save(torch.arange(64), path)
+    source = TokenFile(path, 4)
+    next(iter(source))
+    state = source.state_dict()
+    for other in (TokenFile(path, 8), TokenFile(path, 4, reserved_tokens=4)):
+        with pytest.raises(ValueError, match="layout"):
+            other.load_state_dict(state)
+    with pytest.raises(ValueError, match="worker layout"):
+        Batches(source, num_workers=2).load_state_dict(state)
+
+    original = setup_dataloader(sharded_stream)
+    snapshot = original.state_dict()
+    sharded_stream.PackingDataLoader.max_seq_len += 1
+    with pytest.raises(ValueError, match="packing schedule"):
+        setup_dataloader(sharded_stream).load_state_dict(snapshot)
+
+
+def test_json_resume_checks_files(tmp_path):
+    from dataloaders.sources import json_files
+
+    (tmp_path / "one.json").write_text('{"text":"one"}')
+    state = json_files(tmp_path).state_dict()
+    (tmp_path / "two.json").write_text('{"text":"two"}')
+    with pytest.raises(ValueError, match="different dataset"):
+        json_files(tmp_path).load_state_dict(state)

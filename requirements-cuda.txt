@@ -19,5 +19,6 @@
 # Mohawk's component import guard keeps the repository's top-level `utils`
 # package ahead of third-party packages from this stack.
 mamba-ssm==2.3.2.post1
+fla-core[cuda]==0.6.2
 causal-conv1d==1.6.2.post1
 quack-kernels==0.5.3

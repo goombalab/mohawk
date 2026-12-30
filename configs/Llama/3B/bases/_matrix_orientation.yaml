@@ -23,6 +23,7 @@ TrainDataConfig:
     batch_size: 1
 
 TrainConfig:
+  attn_implementation: eager
   n_tokens: !!float 1e9
   effective_batch_size: 64  # don't divide by n_gpus
   mixed_precision: true  
@@ -49,3 +50,6 @@ EvalConfig:
     TorchDataLoader:
       num_workers: 0
       batch_size: 8
+
+TeacherConfig:
+  attn_implementation: eager

@@ -4,3 +4,4 @@ LOAD:
 
 DistillConfig:
   name: pure_vanilla_3B
+  head_mapping: append_group_mean

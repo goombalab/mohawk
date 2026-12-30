@@ -47,7 +47,7 @@ ROPE_SCALING:
   original_max_position_embeddings: 8192
   rope_type: llama3
 ComponentsConfig:
-  name: LayeredMambaLM
+  name: CausalLM
   input:
     vocab_size: 128256
     tie_embeddings: true

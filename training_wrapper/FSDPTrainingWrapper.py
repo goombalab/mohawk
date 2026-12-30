@@ -21,9 +21,15 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
     def _prepare_model(self, sharding_strategy="HYBRID_SHARD", cpu_offload=False,
                        activation_checkpointing=True, **kwargs):
         self.cpu_offload = cpu_offload
-        self.use_orig_params = self.compile_model
+        # FSDP pads original parameters to 16-byte boundaries. Otherwise a
+        # per-head vector can misalign every subsequent BF16 projection.
+        self.use_orig_params = self.mode == "train" or self.compile_model
+        if self.mode == "train":
+            from distill.optimizers import prepare_sharded_optimizer
+
+            self._optimizer_metadata = prepare_sharded_optimizer(self._model, self.config.OptimizerConfig)
         self._compile_model()
-        self._model = self._setup_fsdp(sharding_strategy, activation_checkpointing and self.mode == "train")
+        self._model = self._setup_fsdp(sharding_strategy, self.mode == "train" and activation_checkpointing)
 
     @property
     def module(self):
@@ -40,12 +46,25 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         # Bind decoding to the sharded root so every forward runs FSDP hooks.
         return type(self.module).generate(self.model, *args, **kwargs)
 
+    def clip_grad_norm(self, max_norm):
+        # Clipping an infinite norm can leave finite zeros on some shards.
+        self._grad_norm = super().clip_grad_norm(max_norm)
+        return self._grad_norm
+
+    def _invalid_gradients(self):
+        norm = getattr(self, "_grad_norm", None)
+        self._grad_norm = None
+        if norm is None:
+            grads = [p.grad for p in self.model.parameters() if p.grad is not None and p.grad.numel()]
+            norm = (torch.stack(torch._foreach_norm(grads, float("inf"))).amax()
+                    if grads else torch.zeros((), device=self.device))
+        # Decide before entering optimizer collectives, including on empty ranks.
+        invalid = (~torch.isfinite(norm)).to(device=self.device, dtype=torch.int32)
+        if torch_dist.is_initialized():
+            torch_dist.all_reduce(invalid, op=torch_dist.ReduceOp.MAX)
+        return bool(invalid.item())
+
     def no_sync(self):
-        # Mixer alignment backpropagates one layer at a time. FSDP cannot flush
-        # pending full gradients for layers absent from the next backward graph.
-        # Accumulate reduced shards instead, retaining no_sync for full forwards.
-        if self.config.DistillConfig.get("mixer_only"):
-            return super().no_sync()
         if isinstance(self._model, FSDP):
             if not getattr(self, "_logged_no_sync", False):
                 logger.info("[TRAINING_WRAPPER] Using FSDP no_sync for gradient accumulation.")
@@ -74,7 +93,7 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
             )
 
         # Wrap for good sharding. Probe common transformer layouts; HF GPT-2
-        # exposes its blocks at .transformer.h, our LayeredMambaLM at
+        # exposes its blocks at .transformer.h, our CausalLM at
         # .backbone.layers, Llama-style models at .model.layers.
         if hasattr(self._model, "backbone") and hasattr(self._model.backbone, "layers"):
             layers = self._model.backbone.layers
@@ -97,14 +116,6 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                 "FSDP will wrap the whole module."
             )
 
-        # USE ORIGINAL PARAMS?
-        # Cannot flatten params if some are not trainable and some are
-        if len(set([p.requires_grad for p in self._model.parameters()])) > 1:
-            logger.warning(
-                "Cannot flatten params if some are not trainable and some are."
-                " Setting use_orig_params=True."
-            )
-            self.use_orig_params = True
         kwargs["use_orig_params"] = self.use_orig_params
         
         if self.weights_from_rank0:
@@ -112,6 +123,18 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
                 kwargs["sync_module_states"] = True
             else:
                 self._broadcast_weights_from_rank0()
+
+        # Layerwise alignment never looks up tokens. Sharding the frozen
+        # embedding on the root gathers it again for every layer invocation.
+        if self.mode == "train" and self.config.TrainConfig.get("replicate_frozen_embedding", False):
+            embedding = self._model.backbone.embedding
+            if embedding.weight.requires_grad:
+                raise ValueError("Only a frozen embedding can be excluded from FSDP")
+            embedding.to(self.device)
+            if self.weights_from_rank0 and self.device.type == "cuda":
+                # FSDP skips ignored parameters when synchronizing module state.
+                torch_dist.broadcast(embedding.weight, src=0)
+            kwargs["ignored_modules"] = [embedding]
 
         # CPU OFFLOAD
         if self.cpu_offload:
@@ -135,8 +158,23 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         return self._model
 
     def _restore_optimizer(self, path):
-        state = torch.load(path, map_location="cpu", weights_only=True) if is_master else None
+        from utils.weights_utils import load_optimizer_state
+
+        state = load_optimizer_state(path) if is_master else None
         self.optimizer.load_state_dict(FSDP.scatter_full_optim_state_dict(state, self._model))
+        # Older flat-parameter checkpoints share one Adam step tensor per
+        # block. Each original parameter now increments its own counter.
+        for values in self.optimizer.state.values():
+            if torch.is_tensor(values.get("step")):
+                values["step"] = values["step"].clone()
+
+    def _full_optimizer_state(self):
+        if not self.optimizer:
+            return None
+        gather = partial(FSDP.optim_state_dict, self._model, self.optimizer)
+        if hasattr(self.optimizer, "gather_sharded_state"):
+            return self.optimizer.gather_sharded_state(gather)
+        return gather()
 
     def _checkpoint_state(self):
         full_state_config = fsdp_module.FullStateDictConfig(offload_to_cpu=torch.cuda.is_available(), rank0_only=True)
@@ -149,5 +187,5 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
             optim_state_dict_config=full_optim_config,
         ):
             weights = self._model.state_dict()
-            optimizer = FSDP.optim_state_dict(self._model, self.optimizer) if self.optimizer else None
+            optimizer = self._full_optimizer_state()
         return weights, optimizer

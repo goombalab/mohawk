@@ -1,6 +1,6 @@
 # Paper layers 5, 12, 17, 23 (one-based).
 ComponentsConfig:
-  name: LayeredMambaLM
+  name: CausalLM
   input: {vocab_size: 51200, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: true}
   MixerModel:
     name: LlamaModel

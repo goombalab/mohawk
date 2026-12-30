@@ -3,14 +3,16 @@ from pathlib import Path
 from accelerate import init_empty_weights
 
 from components.cores.attention import ROPE_FIELDS
+from components.teacher import fuse_teacher_layers
 from utils.logging import logger
-from utils.build_model import build_model, load_hf_model, load_checkpoint_config
-from utils.retrieval import transfer_heads
-from transformers import AutoModelForCausalLM, AutoConfig, PreTrainedModel
-from utils.weights_utils import load_weights
-from utils.distributed import is_master, barrier, world_size
+from utils.build_model import build_model, build_pretrained_teacher, inference_dtype
+from utils.checkpoints import load_checkpoint_config
+from utils.weights_utils import allows_missing_weights
+from utils.init_weights import initialize_from_teacher, load_weights
+from transformers import PreTrainedModel
+from utils.distributed import get_device, is_master, barrier, world_size
 from training_wrapper import CentralizedTrainingWrapper, FSDPTrainingWrapper, DDPTrainingWrapper
-from utils.config import Config, checkpoint_dir
+from utils.config import Config
 
 
 def move_meta_to_cpu(model: torch.nn.Module):
@@ -81,34 +83,6 @@ def eager_init(
         return wrapper_cls(model=model, config=cfg, mode=mode,
                            weights_from_rank0=teacher is not None and world_size > 1, **details_cfg)
 
-@torch.no_grad()
-def initialize_from_teacher(student, teacher, options=None):
-    """Load shared weights once. Split-head projections require a head permutation."""
-    layers = student.backbone.layers
-    if len(layers) != len(teacher.model.layers):
-        raise ValueError("Student and initialization teacher must have the same depth")
-    shared = ["backbone.embedding.", "backbone.final_layernorm.", ".input_layernorm.",
-              ".post_attention_layernorm.", ".mlp."]
-    if isinstance(student.lm_head, torch.nn.Module):
-        shared.append("lm_head.")
-    for i, block in enumerate(layers):
-        if hasattr(getattr(block, "mixer", None), "self_attn"):
-            shared.append(f"layers.{i}.mixer.self_attn.")
-
-    mapping = dict(rename={"model.": "backbone.", "embed_tokens.": "embedding.",
-                           ".norm.": ".final_layernorm.", ".self_attn.": ".mixer.self_attn."},
-                   white_list=shared, allow_unexpected_keys=False)
-    mapping.update(options or {})
-    item = Config(state_dict=teacher.state_dict(), **mapping)
-    _, _, missing = load_weights(student, model_dtype=student.backbone.embedding.weight.dtype,
-                                 load_cfgs=[item])
-    if not options and any(key in name for key in shared for name in missing):
-        raise ValueError("Teacher is missing required shared student weights")
-    for block, original in zip(layers, teacher.model.layers, strict=True):
-        if hasattr(block, "att_heads"):
-            transfer_heads(block, original.self_attn, block.config.heads)
-
-
 def inherit_rope(model, source):
     """Use the initial teacher's rotary settings, including on standalone attention paths."""
     targets = [model.input]
@@ -130,7 +104,24 @@ def inherit_teacher_config(components, teacher):
     )
 
 
-def init_student(cfg, teacher=None, mode="train"):
+def load_teacher(cfg, on_load=None):
+    if get_device().type == "cpu":
+        cfg.TeacherConfig.mixed_precision = False
+        cfg.TeacherConfig.model_dtype = "float32"
+    if cfg.TeacherConfig.get("attn_implementation") == "flash_attention_2":
+        from transformers.utils import is_flash_attn_2_available
+
+        if get_device().type != "cuda" or not is_flash_attn_2_available():
+            logger.info("FlashAttention-2 unavailable, using SDPA for the teacher.")
+            cfg.TeacherConfig.attn_implementation = "sdpa"
+    return lazy_init(
+        details_cfg=cfg.TeacherConfig,
+        load_cfg=Config(model=[Config(path=cfg.TeacherConfig.dir)]),
+        cfg=cfg, mode="inference", on_load=on_load,
+    )
+
+
+def init_student(cfg, teacher=None, mode="train", *, device=None):
     """Use the initial teacher layout throughout downstream checkpoint handoffs."""
     components = cfg.ComponentsConfig
     if cfg.LoadConfig.get("initialize_from_teacher"):
@@ -143,8 +134,15 @@ def init_student(cfg, teacher=None, mode="train"):
             components.input.tie_embeddings = saved.input.tie_embeddings
             if saved != components:
                 raise ValueError(f"Student architecture or retained heads changed since {path}")
-    init_fn = get_init_fn(cfg.TrainConfig.get("init_fn", "lazy"))
-    return init_fn(components_cfg=components, details_cfg=cfg.TrainConfig,
+    # Partial transfers need real initial values for untouched parameters.
+    entries = cfg.LoadConfig.get("model") or []
+    partial = any((allows_missing_weights(item) and ("allow_missing_keys" in item or "strict" in item))
+                  or item.get("type") == "init_ssm_from_attention"
+                  for item in entries)
+    default = "eager" if partial or (not entries and teacher is None) else "lazy"
+    init_fn = get_init_fn(cfg.TrainConfig.get("init_fn", default))
+    details = cfg.TrainConfig if device is None else Config(**dict(cfg.TrainConfig, device=str(device)))
+    return init_fn(components_cfg=components, details_cfg=details,
                    load_cfg=cfg.LoadConfig, cfg=cfg, mode=mode, teacher=teacher)
 
 
@@ -152,14 +150,8 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
     """Materialize checkpoint weights once, before the wrapper distributes them."""
     dtype = getattr(torch, details_cfg.model_dtype)
     if details_cfg.get("pretrained"):
-        checkpoint_dir(details_cfg.dir)
-        options = dict(attn_implementation=details_cfg.attn_implementation, torch_dtype=dtype)
-        if is_master:
-            model = load_hf_model(AutoModelForCausalLM, details_cfg.dir, **options)
-        else:
-            config = AutoConfig.from_pretrained(details_cfg.dir)
-            with torch.device("meta"):
-                model = AutoModelForCausalLM.from_config(config, **options)
+        model = build_pretrained_teacher(details_cfg.dir, dtype, details_cfg.attn_implementation,
+                                         materialize=is_master)
     else:
         bootstrap = teacher is not None and not load_cfg.get("model")
         if bootstrap and is_master:
@@ -178,6 +170,8 @@ def lazy_init(cfg, details_cfg, load_cfg, mode, components_cfg=None, on_load=Non
                 if missing:
                     raise ValueError(f"Missing weights during lazy initialization: {missing}")
 
+    if mode == "inference" and details_cfg.get("fuse_decoder") and torch.cuda.is_available():
+        fuse_teacher_layers(model)
     if on_load is not None:
         on_load(model)
     barrier()
@@ -195,18 +189,19 @@ def load_inference_wrapper(directory, device):
     """Restore a native checkpoint with the same lazy loading as training."""
     cfg = load_checkpoint_config(directory)
     train = cfg.get("TrainConfig", {})
+    device = get_device(device)
+    dtype = inference_dtype(device, saved=train.get("model_dtype"))
     details = Config(
-        model_dtype=train.get("model_dtype", "float32"),
-        mixed_precision=train.get("mixed_precision", False),
+        model_dtype=str(dtype).removeprefix("torch."),
+        mixed_precision=device.type != "cuda" and train.get("mixed_precision", False),
         attn_implementation=train.get("attn_implementation", "eager"),
         wrapper_type=train.get("wrapper_type", "fsdp"),
         sharding_strategy=train.get("sharding_strategy", "FULL_SHARD"),
         activation_checkpointing=False, compile_model=False,
     )
+    if world_size == 1:
+        details.device = str(device)
     weights = Config(path=str(directory), allow_missing_keys=False, allow_unexpected_keys=False)
     wrapper = lazy_init(cfg=cfg, details_cfg=details, components_cfg=cfg.get("ComponentsConfig", cfg),
                         load_cfg=Config(model=[weights]), mode="inference")
-    if world_size == 1:
-        wrapper.model.to(device)
-        wrapper.device = torch.device(device)
     return wrapper

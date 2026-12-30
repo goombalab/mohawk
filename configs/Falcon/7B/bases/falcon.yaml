@@ -7,7 +7,7 @@ SSM_INPUT: {d_state: 16, expand: 1, chunk_size: 128, headdim: 128, n_v_heads: 32
 
         
 ComponentsConfig:
-  name: LayeredMambaLM
+  name: CausalLM
   input: {vocab_size: 65024, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: false}
   MixerModel:
     name: LlamaModel

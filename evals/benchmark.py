@@ -5,7 +5,6 @@ import argparse
 from contextlib import contextmanager, ExitStack
 from functools import partial
 import os
-import sys
 from pathlib import Path
 
 
@@ -42,15 +41,13 @@ def build_arg_parser():
 
 
 if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
 
-    if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-        build_arg_parser().print_help()
-        raise SystemExit(0)
+    prepare_cli(build_arg_parser)
 
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 import pandas as pd
 import torch
@@ -71,10 +68,9 @@ from lm_eval import simple_evaluate
 # Other
 from utils.logging import logger, wandb
 from utils.config import Config
-from utils.build_model import (
-    build_n_load_model, get_tokenizer, import_model_registration_modules,
-    model_backend, resolve_mohawk_checkpoint,
-)
+from utils.build_model import build_n_load_model, import_model_registration_modules
+from utils.tokenizer import get_tokenizer
+from utils.checkpoints import model_backend, resolve_mohawk_checkpoint
 from utils.init_model import load_inference_wrapper
 from utils.utils import retry_http
 
@@ -91,26 +87,30 @@ def aggregate_results(evaluation: dict, tasks: list):
     agg_results = {}
     priority = ["acc_norm,none", "acc,none", "contains,none", "exact_match,flexible-extract", 
                 "exact_match,strict-match", "inst_level_strict_acc,none", "word_perplexity,none"]
-    for task, results in evaluation["results"].items():
+    directions = set()
+    for task, metrics in evaluation["results"].items():
         if task not in tasks:
-            continue # we take groups of tasks and not individual tasks
-        elif task =='arc_easy':
-            agg_results[task] = results["acc,none"]
             continue
+        names = ["acc,none"] if task == "arc_easy" else priority
+        primary = next((name for name in names if name in metrics), None)
+        if primary is None:
+            candidates = [name for name in metrics if name != "alias" and "_stderr" not in name]
+            if len(candidates) != 1:
+                raise ValueError(f"Ambiguous benchmark metrics for {task}: {candidates}")
+            primary = candidates[0]
+        metric = primary.split(",")[0]
+        metadata = evaluation.get("higher_is_better", {}).get(task, {})
+        higher = metadata.get(metric, metadata.get(primary))
+        if higher is None:
+            higher = not metric.endswith(("perplexity", "loss", "bits_per_byte"))
+        directions.add(higher)
+        agg_results[task] = metrics[primary]
 
-
-        for name in priority:
-            if name in results:
-                agg_results[task] = results[name]
-                break
-        
-        if task not in agg_results:
-            agg_results.update({f"{task} ({name})": value for name, value in results.items() if name != 'alias'})
-        
-    results = pd.DataFrame([agg_results], index=["Result"]).transpose()
-    results = results.sort_index()
-    results.loc['AVG'] = results.mean(numeric_only=True)
-
+    if len(directions) != 1:
+        raise ValueError("Select benchmark tasks with a common score direction")
+    results = pd.DataFrame({"Result": agg_results}).sort_index()
+    results.loc["AVG"] = results.mean(numeric_only=True)
+    results.attrs["higher_is_better"] = directions.pop()
     return results
 
 def samples_to_file(evaluation: dict):
@@ -206,9 +206,11 @@ class evaluator(EvalAPI):
         *args : list,
         **kwargs : dict,
     ):
-        super().__init__(*args, **kwargs, name="eval_lm")
+        name = "eval_lm" if num_fewshot is None else f"eval_lm_{num_fewshot}shot"
+        super().__init__(*args, **kwargs, name=kwargs.pop("name", name))
         self.cfg = cfg
         self.tasks = tasks
+        self.higher_is_better = set(tasks) != {"wikitext"}  # Refined by lm-eval metadata.
         self.enable_tqdm = enable_tqdm
         self.distributed = distributed
         self.batch_size = batch_size
@@ -216,17 +218,15 @@ class evaluator(EvalAPI):
         self.num_fewshot = num_fewshot
         self.log_samples = log_samples
         self.limit = limit
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = str(distributed_utils.get_device(device))
         self.local_files_only = local_files_only
         self.tokenizer = tokenizer if tokenizer is not None else get_tokenizer(
             cfg.TeacherConfig.dir, local_files_only=local_files_only
         )
 
     def is_better(self, current_best, new):
-        """
-        A higher lm_eval score is better.
-        """
-        return current_best["eval_score"] < new["eval_score"]
+        previous, candidate = current_best["eval_score"], new["eval_score"]
+        return candidate > previous if self.higher_is_better else candidate < previous
 
     def _evaluate(self, wrapper_model, *args, **kwargs):
         adapter = DistributedHFLM if self.distributed and world_size > 1 else HFLM
@@ -234,6 +234,7 @@ class evaluator(EvalAPI):
                           max_length=self.max_length, batch_size=self.batch_size, add_bos_token=True)
         results = _benchmark(wrapped, self.tasks, self.log_samples, self.limit,
                              self.num_fewshot, self.device, self.local_files_only)
+        self.higher_is_better = results.attrs["higher_is_better"]
         return {"eval_score": results.loc["AVG"].mean(), "task_results": results}
 
 
@@ -248,7 +249,7 @@ def _benchmark(
     verbosity="ERROR",
     **kwargs,
 ):
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = str(distributed_utils.get_device(device))
 
     with _local_hf_cache_mode(local_files_only):
         evaluate = partial(simple_evaluate,
@@ -267,10 +268,15 @@ def _benchmark(
         )
         evaluation = evaluate() if local_files_only else retry_http(evaluate, delay=20)
     if wrapped_model.world_size > 1:
-        results = aggregate_results(evaluation, tasks) if global_rank == 0 else None
+        try:
+            results = aggregate_results(evaluation, tasks) if global_rank == 0 else None
+        except ValueError as error:
+            results = error
         tmp = [results if global_rank == 0 else None]
         torch_dist.broadcast_object_list(tmp, src=0)
         results = tmp[0]
+        if isinstance(results, ValueError):
+            raise results
     else:
         results = aggregate_results(evaluation, tasks)
 
@@ -282,7 +288,7 @@ def _benchmark(
     return results
 
 def run_benchmark(args, backend):
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = str(distributed_utils.get_device(args.device))
     tokenizer = get_tokenizer(args.dir, local_files_only=args.local_files_only)
     options = dict(tokenizer=tokenizer, backend="causal", batch_size=args.batch_size)
     if backend == "hf":

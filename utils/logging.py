@@ -1,8 +1,11 @@
 import logging
 import os
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import torch
+import torch.distributed as dist
 import wandb
 
 logger = logging.getLogger("mohawk")
@@ -72,3 +75,40 @@ def init_logging(cfg, wandb_id=None):
             finally:
                 logger.removeHandler(file)
                 logger.removeHandler(console)
+
+
+class TrainingMetrics:
+    """Report distributed scores and wall time of the slowest rank per update."""
+
+    def __init__(self, tag, device, finalize_score):
+        self.tag = tag
+        self.device = device
+        self.finalize_score = finalize_score
+        self.times = []
+
+    def _now(self):
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return time.perf_counter()
+
+    def start_step(self):
+        self.start = self._now()
+
+    def finish_step(self, scores, step, num_steps):
+        duration = torch.tensor(self._now() - self.start, device=self.device)
+        score = (torch.stack(scores).sum() if self.finalize_score
+                 else torch.tensor(scores, device=self.device).mean())
+        if dist.is_initialized():
+            dist.all_reduce(score)
+            score /= dist.get_world_size()
+            dist.all_reduce(duration, op=dist.ReduceOp.MAX)
+        if self.finalize_score:
+            score = self.finalize_score(score)
+        self.times.append(duration)
+        if step % 100 == 0:
+            elapsed = torch.stack(self.times).mean().item()
+            logger.info(
+                f"[{self.tag}] Step {step}/{num_steps} - AVG_SCORE {score:.6f} - AVG_STEP_TIME {elapsed:.4f}s"
+            )
+            self.times.clear()
+        return score.item()

@@ -3,12 +3,9 @@ import torch.nn as nn
 
 from transformers.models.llama.modeling_llama import LlamaRMSNorm
 from components._factory import apply_module_factory_kwargs
+from components.packing import sequence_packing
 from components.registry import Registry
 from components.cores.attention import ROPE_FIELDS
-from components._repo_path import ensure_repo_root_on_path
-
-ensure_repo_root_on_path()
-
 from utils.config import Config
 
 
@@ -37,10 +34,10 @@ class MixerModel(nn.Module):
         for block_cfg in self.config.Blocks:
             Block = Registry(block_cfg.name)
             n_layers = block_cfg.n_layers
-            options = kwargs
+            options = dict(kwargs, n_layer=n_layer)
             attention = block_cfg.get("attn_layer") or block_cfg.get("Layer")
             if attention and attention.name in ("LlamaAttention", "Qwen2Attention"):
-                options = dict(kwargs, backbone_rope=rope)
+                options["backbone_rope"] = rope
             layers = nn.ModuleList(
                 [
                     Block(
@@ -99,6 +96,8 @@ class MixerModel(nn.Module):
         #     auto_dtype = torch.get_autocast_gpu_dtype()
         #     hidden_states = hidden_states.to(auto_dtype)
         
+        if kwargs.get("packing") is None:
+            kwargs["packing"] = sequence_packing(position_ids)
         if position_ids is None:
             batch_size = inputs_embeds.shape[0]
             seq_len = inputs_embeds.shape[1]
@@ -144,6 +143,3 @@ class MixerModel(nn.Module):
         # Last layer, apply layer norm
         outputs["last_hidden_state"] = self.final_layernorm(hidden_states)
         return outputs
-
-    def _layer_forward(self, layer_idx, *args, **kwargs):
-        return self.layers[layer_idx](*args, **kwargs)

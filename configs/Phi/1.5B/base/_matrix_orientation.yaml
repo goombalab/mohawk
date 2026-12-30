@@ -12,4 +12,8 @@ OptimizerConfig:
   lr: 2.0e-04
 
 TrainConfig:
+  attn_implementation: eager
   n_tokens: !!float 1e9
+
+TeacherConfig:
+  attn_implementation: eager

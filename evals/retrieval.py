@@ -4,10 +4,34 @@ import json
 from itertools import islice
 from pathlib import Path
 
+
+def build_arg_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--rank", type=Path, help="Write teacher head ranking to JSON")
+    parser.add_argument("--checkpoint")
+    parser.add_argument("--samples", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--length", type=int, help="Report analytical memory only")
+    parser.add_argument("--student-scores", type=Path)
+    parser.add_argument("--teacher-scores", type=Path)
+    return parser
+
+
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
+
+    prepare_cli(build_arg_parser)
+
+
 import torch
 
 from dataloaders import setup_dataloader
-from utils.build_model import build_n_load_model, get_tokenizer
+from utils.build_model import build_n_load_model
+from utils.tokenizer import get_tokenizer
 from utils.retrieval import resolve_heads
 from utils.config import load_config
 from utils.distributed import get_device
@@ -46,7 +70,11 @@ def kv_retrieval_accuracy(model, data):
         ids = ids.to(device)
         logits = model(input_ids=ids[None, :-1], use_cache=False).logits
         correct += int(torch.equal(logits[0, start-1:].argmax(-1), ids[start:]))
-    return correct / len(data)
+    totals = torch.tensor([correct, len(data)], device=device)
+    if torch.distributed.is_initialized():
+        torch.distributed.all_reduce(totals)
+    hits, count = totals.tolist()
+    return hits / count
 
 
 class evaluator(EvalAPI):
@@ -100,16 +128,7 @@ def cache_bytes(cfg, length):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--rank", type=Path, help="Write teacher head ranking to JSON")
-    parser.add_argument("--checkpoint")
-    parser.add_argument("--samples", type=int, default=1000)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--length", type=int, help="Report analytical memory only")
-    parser.add_argument("--student-scores", type=Path)
-    parser.add_argument("--teacher-scores", type=Path)
-    args = parser.parse_args()
+    args = build_arg_parser().parse_args()
     cfg = resolve_heads(load_config(args.config))
     if args.length is not None:
         print(json.dumps(cache_bytes(cfg, args.length)))

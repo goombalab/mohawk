@@ -232,8 +232,7 @@ class PackingDataLoader(Stream):
                  "remaining": self.remaining, "skip": self.skip}
         if self.num_batches is not None:
             state.update(block_index=self.block_index, epoch_index=self.epoch_index)
-        if self.epoch_tokens is not None or self.chat or self.reserved_tokens or self.held_out:
-            state["schedule"] = self._schedule()
+        state["schedule"] = self._schedule()
         if self.queued and self.remaining != 0:
             state["queued"] = self.queued.copy()
         if self.assistant_only_loss:

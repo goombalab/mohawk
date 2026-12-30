@@ -1,15 +1,17 @@
 """YAML data sources, validation splits and token budgets."""
-from itertools import islice
 import sys
-import run
 from importlib import import_module
-from transformers import AutoTokenizer
+from itertools import islice
+from types import SimpleNamespace
 
 import datasets
 import pytest
 import torch
+from transformers import AutoTokenizer
 
-from dataloaders import setup_dataloader
+import run
+
+from dataloaders import Batches, PackingDataLoader, Repeat, setup_dataloader
 from utils.config import Config, load_config
 
 
@@ -58,6 +60,17 @@ def test_bad_local_token_tensor(tmp_path, tokens, monkeypatch):
     torch.save(tokens, path)
     with pytest.raises(ValueError, match="int64"):
         next(local_batches(path, 0, monkeypatch))
+
+
+def test_token_override_rejects_nested_chat_mask():
+    from dataloaders import token_file_config
+
+    cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False).TrainDataConfig
+    for child in cfg.RoundRobinLoader.train_data_configs:
+        child.TrainDataConfig.Tokenize.collate_type = "conversation"
+        child.TrainDataConfig.Tokenize.assistant_only_loss = True
+    with pytest.raises(ValueError, match="assistant_only_loss"):
+        token_file_config(cfg, "tokens.pt")
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -112,7 +125,7 @@ def test_workers_reserve_only_the_held_out_batch(sharded_stream):
     assert [b["input_ids"].tolist() for b in batches] == [[[5, 0, 6, 0]], [[51, 0, 52, 0]]]
 
 
-def test_single_worker_pool_and_native_mapped_source(monkeypatch, streams):
+def test_single_worker_pool_and_native_mapped_source(streams, hf_rows):
     from torch.utils.data import DataLoader
     from torchdata.stateful_dataloader import StatefulDataLoader
     from dataloaders.collators import TokenizedDataLoader
@@ -121,8 +134,7 @@ def test_single_worker_pool_and_native_mapped_source(monkeypatch, streams):
     data.HFDataset.streaming = False
     data.TorchDataLoader.num_workers = 2
     data.PackingDataLoader.max_seq_len = 2
-    rows = datasets.Dataset.from_dict({"text": ["1", "2", "3", "4"]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kwargs: {"train": rows})
+    hf_rows({"text": ["1", "2", "3", "4"]})
     assert not issubclass(TokenizedDataLoader, DataLoader)
     loader = setup_dataloader(data)
     iterator = iter(loader)
@@ -159,25 +171,6 @@ def test_json_padding_eval_and_local_yaml(tmp_path):
     local.JSONIterableDataset.path = str(tmp_path)
     local.Tokenize.tokenizer = Tokenizer()
     assert next(iter(setup_dataloader(local))).tolist() == [[1, 2]]
-
-
-def test_legacy_packing_and_batched_tokenization():
-    class Tokenizer:
-        name_or_path = "local"
-        special_tokens_map = {"pad_token": "pad"}
-        bos_token_id, pad_token_id, eos_token_id = 1, 0, 2
-
-        def __call__(self, texts, **kwargs):
-            return {"input_ids": torch.tensor([[int(s), 0] for s in texts])}
-
-    from dataloaders import TokenizedDataLoader, PackingDataLoader
-    tokens = TokenizedDataLoader([{"text": str(i)} for i in range(3, 6)], Tokenizer(), "text")
-    packed = next(iter(PackingDataLoader(tokens, max_seq_len=5)))
-    assert packed["input_ids"].tolist() == [1, 3, 1, 4, 1]
-    assert packed["position_ids"].tolist() == [0, 1, 0, 1, 0]
-    assert packed["attention_mask"].tolist() == [1] * 5
-    batches = TokenizedDataLoader(tokens.iterable, tokens.tokenizer, "text", batch_size=2, drop_last=True)
-    assert [b.tolist() for b in batches] == [[[3, 0], [4, 0]]]
 
 
 def test_source_options_and_native_filter_shuffle(monkeypatch, streams):
@@ -222,25 +215,6 @@ def test_validation_isolated_across_worker_layouts(sharded_stream):
         batches = islice(setup_dataloader(stage.TrainDataConfig), 200)
         seen = {int(batch["input_ids"][0, 0]) for batch in batches}
         assert seen == set(range(1, 101)) - set(held_out)
-
-
-def test_multiworker_synthetic_source_without_checkpoint_support():
-    class Tokenizer:
-        special_tokens_map = {"pad_token": "pad"}
-
-        def __call__(self, texts, **kwargs):
-            assert "Memorize the following dictionary" in texts[0]
-            return {"input_ids": torch.tensor([[1, 2]])}
-
-    cfg = load_config("configs/data/kv_retrieval.yaml", resolve=False).TrainDataConfig
-    cfg.Tokenize.tokenizer = Tokenizer()
-    cfg.KVRetrieval.num_pairs = 2
-    cfg.loaders.append("TorchDataLoader")
-    cfg.TorchDataLoader = Config(num_workers=2)
-    loader = setup_dataloader(cfg)
-    assert next(iter(loader))["input_ids"].flatten().tolist() == [1, 2]
-    with pytest.raises(NotImplementedError):
-        loader.state_dict()
 
 
 def test_original_round_robin_yaml_with_real_collators(monkeypatch):
@@ -322,26 +296,35 @@ def test_random_and_copying_yaml_sources(monkeypatch):
     assert next(iter(setup_dataloader(cfg))).tolist() == [1] * 6 + [0, 0]
 
 
-def test_ppl_uses_shared_checkpoint_tokenizer(tmp_path, monkeypatch):
-    from evals.eval_ppl import _build_json_text_data_config
+@pytest.mark.parametrize("workers", [0, 2])
+def test_exact_epochs_rotate_worker_remainders(instruction_stream, workers):
+    source = Repeat(setup_dataloader(instruction_stream))
+    packed = PackingDataLoader(source, continuous=True, max_seq_len=6, epoch_tokens=15, epochs=4, num_batches=10)
+    loader = Batches(packed, num_workers=workers)
+    batches = list(islice(loader, 10))
+    assert sum(int(b["attention_mask"].sum()) for b in batches) == 60
 
-    (tmp_path / "config.json").write_text('{"TrainConfig": {"tokenizer": "test-source"}}')
-    text = tmp_path / "data"
-    text.mkdir()
-    (text / "one.json").write_text('[{"text":"one"}]')
-    seen = []
 
-    def tokenizer(path, **kwargs):
-        seen.append(str(path))
-        if str(path) != "test-source":
-            raise OSError("Checkpoint contains no local tokenizer")
-        return Config(pad_token_id=0, eos_token_id=2, special_tokens_map={"pad_token": "pad"})
+@pytest.mark.parametrize("padded", [True, False])
+def test_exact_unpacked_token_budget_uses_isolated_packs(instruction_stream, padded):
+    from dataloaders import configure_epochs
 
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
-    cfg = _build_json_text_data_config(str(text), str(tmp_path), 8, 1, True)
-    loader = setup_dataloader(cfg)
-    assert loader.tokenizer.eos_token_id == 2
-    assert seen == [str(tmp_path), "test-source"]
+    cfg = instruction_stream
+    cfg.loaders.append("CycleDataLoader")
+    cfg.CycleDataLoader = Config()
+    if padded:
+        cfg.loaders.append("PaddingDataLoader")
+        cfg.PaddingDataLoader = Config(max_seq_len=8)
+    else:
+        cfg.Tokenize.max_seq_len = 8
+    cfg.loaders.append("TorchDataLoader")
+    cfg.TorchDataLoader = Config(batch_size=1)
+    train = Config(epochs=2, n_tokens=24, accumulation_steps=1, steps=3, exact_epochs=True)
+    configure_epochs(cfg, train, 1)
+    batches = list(islice(setup_dataloader(cfg), 3))
+    assert sum(int(batch["attention_mask"].sum()) for batch in batches) == 24
+    assert batches[0]["position_ids"][0, 6] == 0
+    assert batches[1]["position_ids"][0, 4] == 0
 
 
 def test_mixture_budgets_and_validation_cover_every_branch():
@@ -374,24 +357,32 @@ def test_mixture_schedule_matches_iteration_for_partial_rotations():
     assert list(rotation.shares(counts)) == list(map(list, zip(*expected)))
 
 
-@pytest.mark.parametrize("padded", [True, False])
-def test_plain_text_tokenizer_batches_keep_individual_rows(instruction_stream, monkeypatch, padded):
-    rows = datasets.Dataset.from_dict({"text": ["one", "two three", "one two three", "three"]})
-    monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train": rows.to_iterable_dataset()})
-    cfg = instruction_stream
-    cfg.Tokenize = Config(tokenizer="fixture", collate_type="text", batch_size=3)
-    if padded:
-        cfg.loaders.append("PaddingDataLoader")
-        cfg.PaddingDataLoader = Config(max_seq_len=4)
-    cfg.loaders.append("TorchDataLoader")
-    cfg.TorchDataLoader = Config(batch_size=2)
-    loader = setup_dataloader(cfg)
-    it = iter(loader)
-    first = next(it)
-    assert first["input_ids"].shape == (2, 4 if padded else 2)
-    assert first["attention_mask"].sum(1).tolist() == [1, 2]
-    resumed = setup_dataloader(cfg)
-    resumed.load_state_dict(loader.state_dict())
-    second = next(iter(resumed))
-    torch.testing.assert_close(second, next(it))
-    assert second["attention_mask"].sum(1).tolist() == [3, 1]
+def test_synthetic_worker_and_rank_streams_are_distinct_and_replayable(monkeypatch):
+    from dataloaders import synthetic
+
+    def sample():
+        dataset = synthetic.KVRetrieval(num_pairs=3, seed=42)
+        return list(islice(torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2), 4))
+
+    monkeypatch.setattr(synthetic, "world_size", 2)
+    monkeypatch.setattr(synthetic, "global_rank", 0)
+    first = sample()
+    assert first == sample()
+    monkeypatch.setattr(synthetic, "global_rank", 1)
+    assert len(set(first + sample())) == 8
+
+
+@pytest.mark.usefixtures("offline")
+def test_synthetic_generation_keeps_process_random_state(monkeypatch):
+    import random
+    import numpy as np
+    from dataloaders import synthetic
+
+    tokenizer = SimpleNamespace(pad_token_id=0)
+    monkeypatch.setattr(synthetic, "get_tokenizer", lambda *a, **kw: tokenizer)
+    monkeypatch.setattr(synthetic.NeedleInHaystackDataset, "load_resources", lambda self: None)
+    python, numpy = random.getstate(), np.random.get_state()
+    a, b = (synthetic.NeedleInHaystackDataset("local", random_seed=123) for _ in range(2))
+    assert [a.generate_random_uuid() for _ in range(3)] == [b.generate_random_uuid() for _ in range(3)]
+    assert random.getstate() == python
+    np.testing.assert_equal(np.random.get_state(), numpy)

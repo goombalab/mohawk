@@ -48,6 +48,7 @@ EvalConfig:
   save_latest: true
 
 - Evaluation: eval_ppl
+  n_batches: 200
   frequency: 1000
   mixed_precision: true
   eval_at_start: true

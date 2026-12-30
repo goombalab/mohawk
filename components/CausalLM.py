@@ -9,19 +9,14 @@ import torch
 import torch.nn as nn
 from transformers.utils import ModelOutput
 from huggingface_hub import PyTorchModelHubMixin
-# from mamba_ssm.utils.generation import GenerationMixin
 from components.generation import GenerationMixin
 
 from components.registry import Registry
-from components._repo_path import ensure_repo_root_on_path
-
-ensure_repo_root_on_path()
-
 from utils.config import Config
 
 
 @dataclass
-class CustomMambaCausalLMOutput(ModelOutput):
+class CausalLMOutput(ModelOutput):
     loss: Optional[torch.FloatTensor] = None
     logits: Optional[torch.FloatTensor] = None
     all_hidden_states: Optional[Tuple[torch.FloatTensor, ...]] = None
@@ -31,7 +26,7 @@ class CustomMambaCausalLMOutput(ModelOutput):
     position_embeddings: Optional[torch.FloatTensor] = None
 
 
-class LMHeadModel(
+class CausalLM(
     nn.Module,
     GenerationMixin,
     PyTorchModelHubMixin,
@@ -84,23 +79,12 @@ class LMHeadModel(
         else:
             self.lm_head = lambda x: x @ self.backbone.embedding.weight.t()
 
-        # Forward function
-        self.forward_fn = "_forward"
-
-        return
-
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         return self.backbone.allocate_inference_cache(
             batch_size, max_seqlen, dtype=dtype, **kwargs
         )
 
-    def set_forward_fn(self, forward_fn):
-        self.forward_fn = forward_fn
-
-    def forward(self, *args, **kwargs):
-        return getattr(self, self.forward_fn)(*args, **kwargs)
-
-    def _forward(
+    def forward(
         self,
         input_ids=None,
         inputs_embeds=None,
@@ -111,12 +95,27 @@ class LMHeadModel(
         return_logits=True,
         inference_params=None,
         num_last_tokens=0,
+        layer_idx=None,
+        layer_count=1,
         **kwargs,
     ):
         """
         position_ids overrides the positions inferred from the cache offset.
         num_last_tokens: if > 0, only return the logits for the last n tokens
         """
+        if layer_idx is not None:
+            # Keep a contiguous layer group inside one distributed forward.
+            if layer_count < 1:
+                raise ValueError("layer_count must be positive")
+            for index in range(layer_idx, layer_idx + layer_count):
+                outputs = self.backbone.layers[index](
+                    position_ids=position_ids, return_mixer_matrix=return_mixer_matrix,
+                    return_mixer_hidden_states=return_mixer_hidden_states,
+                    return_hidden_states=return_hidden_states, inference_params=inference_params, **kwargs,
+                )
+                if index + 1 < layer_idx + layer_count:
+                    kwargs["hidden_states"] = outputs["hidden_states"]
+            return outputs
         if "output_hidden_states" in kwargs:
             return_hidden_states = kwargs.pop("output_hidden_states")
         if "output_attentions" in kwargs:
@@ -134,15 +133,14 @@ class LMHeadModel(
         )
 
         if outputs["last_hidden_state"] is not None and return_logits:
-            logits = self.lm_head(outputs["last_hidden_state"]) #.float()
-            outputs["logits"] = (
-                logits if num_last_tokens == 0 else logits[:, -num_last_tokens:]
-            )
+            hidden = outputs["last_hidden_state"]
+            if num_last_tokens:
+                hidden = hidden[:, -num_last_tokens:]
+            outputs["logits"] = self.lm_head(hidden)
         else:
             outputs["logits"] = None
 
-        return CustomMambaCausalLMOutput(
-            loss=None,
+        return CausalLMOutput(
             logits=outputs["logits"],
             all_hidden_states=outputs["all_hidden_states"],
             all_transfer_matrices=outputs["all_transfer_matrices"],
@@ -150,6 +148,3 @@ class LMHeadModel(
             last_hidden_state=outputs["last_hidden_state"],
             position_embeddings=outputs["position_embeddings"],
         )
-
-    def _layer_forward(self, *args, **kwargs):
-        return self.backbone._layer_forward(*args, **kwargs)

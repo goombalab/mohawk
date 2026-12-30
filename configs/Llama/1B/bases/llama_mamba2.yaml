@@ -6,7 +6,7 @@ SSM_LAYER:
     initializer: {a_log: default, x: default, B: default, C: default, D: default, z: identity, out: default, convolution: identity}
     }
 ComponentsConfig:
-  name: LayeredMambaLM
+  name: CausalLM
   input: {vocab_size: 128256, tie_embeddings: true, pad_vocab_size_multiple: 8, lm_head_bias: false}
   MixerModel:
     name: LlamaModel

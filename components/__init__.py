@@ -10,12 +10,8 @@ from pathlib import Path
 import sys
 
 
-def ensure_repo_root_on_path():
-    repo_root = str(Path(__file__).resolve().parents[1])
-    if sys.path and sys.path[0] == repo_root:
-        return
-    try:
-        sys.path.remove(repo_root)
-    except ValueError:
-        pass
-    sys.path.insert(0, repo_root)
+_root = str(Path(__file__).resolve().parents[1])
+if not sys.path or sys.path[0] != _root:
+    if _root in sys.path:
+        sys.path.remove(_root)
+    sys.path.insert(0, _root)

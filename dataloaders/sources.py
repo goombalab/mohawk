@@ -23,10 +23,16 @@ class HFDataset(IterableDataset):
         kwargs = Config(**kwargs).to_dict()
         kwargs.setdefault("cache_dir", os.environ.get("HF_DATASETS_CACHE"))
         self.path, self.name, self.split = path, name, split
+        self.layout = dict(streaming=streaming, rank=global_rank, world_size=world_size,
+                           data_files=kwargs.get("data_files"), revision=kwargs.get("revision"),
+                           data_dir=kwargs.get("data_dir"))
         self.shuffle_buffer_size = shuffle_buffer_size
         self.min_score = min_score
         self.index = self.resume = 0
-        source = datasets.load_dataset(path=path, name=name, streaming=streaming, **kwargs)[split]
+        splits = datasets.load_dataset(path=path, name=name, streaming=streaming, **kwargs)
+        if split == "val" and split not in splits and "validation" in splits:
+            self.split = split = "validation"
+        source = splits[split]
         if min_score is not None:
             source = source.filter(lambda row: row["score"] >= min_score)
         if streaming and shuffle_buffer_size:
@@ -79,7 +85,7 @@ class HFDataset(IterableDataset):
 
     def state_dict(self):
         state = dict(path=self.path, name=self.name, split=self.split, index=self.index,
-                     buffer_size=self.shuffle_buffer_size)
+                     buffer_size=self.shuffle_buffer_size, layout=self.layout)
         if self.min_score is not None or self.skip_samples:
             state.update(min_score=self.min_score, skip_samples=self.skip_samples)
         if self.native and self.index and (self.snapshot is not None or not self.resume):
@@ -87,7 +93,8 @@ class HFDataset(IterableDataset):
         return state
 
     def load_state_dict(self, state):
-        if any(state[key] != getattr(self, key) for key in ("path", "name", "split")):
+        if (state.get("layout", self.layout) != self.layout
+                or any(state[key] != getattr(self, key) for key in ("path", "name", "split"))):
             raise ValueError("Checkpoint belongs to a different dataset")
         if self.shuffle_buffer_size and "window" in state:
             raise ValueError("Cannot resume a window-shuffled checkpoint with native streaming shuffle")
@@ -141,6 +148,8 @@ class TokenFile(IterableDataset):
         ids = torch.load(path, weights_only=True, map_location="cpu")
         if ids.dtype != torch.long:
             raise ValueError("Expected int64 token IDs")
+        self.layout = (str(Path(path).resolve()), ids.numel(), max_seq_len, reserved_tokens, global_rank, world_size)
+        self.modified_ns = Path(path).stat().st_mtime_ns
         self.cursor = 0
         self.max_seq_len = max_seq_len
         ids = ids.flatten()[reserved_tokens * world_size:]
@@ -160,7 +169,9 @@ class TokenFile(IterableDataset):
         self.cursor = 0
 
     def state_dict(self):
-        return {"cursor": self.cursor}
+        return {"cursor": self.cursor, "layout": self.layout, "modified_ns": self.modified_ns}
 
     def load_state_dict(self, state):
+        if state.get("layout") != self.layout or state.get("modified_ns", self.modified_ns) != self.modified_ns:
+            raise ValueError("Token file or sharding layout differs from checkpoint")
         self.cursor = state["cursor"]

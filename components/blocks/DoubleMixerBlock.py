@@ -1,18 +1,32 @@
 import torch.nn as nn
 from torch import Tensor
-from transformers.models.llama.modeling_llama import (
-    LlamaConfig,
-    LlamaMLP,
-    LlamaRMSNorm,
-)
-from transformers.models.qwen2.modeling_qwen2 import (
-    Qwen2Config,
-    Qwen2MLP,
-    Qwen2RMSNorm,
-)
 import torch
-from components._factory import apply_module_factory_kwargs
+from components.mlp import swiglu_mlp
+from components.normalization import residual_norm
+from utils.compilation import compiled_pointwise
 from components.registry import Registry
+
+
+def _stats_grad(x, mean, std, direct, dmean, dstd):
+    # Preserve std_backward's BF16 rounding and zero-variance convention.
+    width = x.shape[-1]
+    grad = torch.where(std == 0, 0.0, dstd / (2 * std))
+    var = (grad * (2.0 / (width - 1))) * (x - mean)
+    return (var if direct is None else direct + var) + dmean / width
+
+
+class _BranchStats(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        mean = x.mean(-1, keepdim=True)
+        std = x.std(-1, keepdim=True)
+        ctx.save_for_backward(x, mean, std)
+        ctx.set_materialize_grads(False)
+        return x, mean, std
+
+    @staticmethod
+    def backward(ctx, direct, dmean, dstd):
+        return compiled_pointwise(_stats_grad)(*ctx.saved_tensors, direct, dmean, dstd)
 
 
 class Normalize(nn.Module):
@@ -24,19 +38,26 @@ class Normalize(nn.Module):
         return f"normalize(eps={self.eps})"
 
     def forward(self, out_attn, out_mamba):
-        """
-        Scales the attention output to match the Mamba output.
-        """
-        mean_attn = out_attn.mean(dim=-1, keepdim=True)  # mean over hidden dim
-        std_attn = out_attn.std(dim=-1, keepdim=True)    # std over hidden dim
+        # Preserve native BF16 reduction order for both branches.
+        scale = _scale_branches
+        if self.training and out_attn.is_cuda and not torch.compiler.is_compiling():
+            scale = compiled_pointwise(scale)
+            if (out_attn.dtype == out_mamba.dtype == torch.bfloat16
+                    and min(out_attn.size(-1), out_mamba.size(-1)) > 1):
+                # Return the attention input too, so its direct gradient can be
+                # accumulated before the mean gradient in the same kernel.
+                attn = _BranchStats.apply(out_attn)
+                _, mean, std = _BranchStats.apply(out_mamba)
+                return scale(*attn, mean, std, self.eps)
+        return scale(
+            out_attn, out_attn.mean(-1, keepdim=True), out_attn.std(-1, keepdim=True),
+            out_mamba.mean(-1, keepdim=True), out_mamba.std(-1, keepdim=True), self.eps,
+        )
 
-        mean_mamba = out_mamba.mean(dim=-1, keepdim=True)
-        std_mamba = out_mamba.std(dim=-1, keepdim=True)
 
-        # Stabilized normalization
-        out_attn_unit = (out_attn - mean_attn) / (std_attn + self.eps)  # zero mean, unit variance (per token)
-        out_attn_scaled = out_attn_unit * (std_mamba + self.eps) + mean_mamba  # match mamba's per-token stats
-        return out_attn_scaled
+def _scale_branches(attention, mean_attn, std_attn, mean_mamba, std_mamba, eps):
+    unit = (attention - mean_attn) / (std_attn + eps)
+    return unit * (std_mamba + eps) + mean_mamba
 
 
 class DoubleMixerBlock(nn.Module):
@@ -76,35 +97,12 @@ class DoubleMixerBlock(nn.Module):
                 **factory_kwargs
             )
 
-        if attn_layer_name == "LlamaAttention":
-            RMSNorm = LlamaRMSNorm
-            MLP = LlamaMLP
-            MLPConfig = LlamaConfig
-        elif attn_layer_name == "Qwen2Attention":
-            RMSNorm = Qwen2RMSNorm
-            MLP = Qwen2MLP
-            MLPConfig = Qwen2Config
-        else:
-            raise ValueError(f"Attention layer {attn_layer_name} not supported")
-
-        # Other components
-        eps = config.input.get("norm_epsilon", 1e-5)
-        self.input_layernorm = RMSNorm(hidden_size=self.d_model, eps=eps)
-        self.post_attention_layernorm = RMSNorm(hidden_size=self.d_model, eps=eps)
-        self.mlp = MLP(
-            MLPConfig(
-                hidden_size=self.d_model,
-                intermediate_size=config.input.mlp_intermediate_size,
-                hidden_act=config.input.mlp_act_fn,
-            )
+        family = {"LlamaAttention": "LlamaBlock", "Qwen2Attention": "Qwen2Block"}
+        decoder = Registry(family[attn_layer_name])
+        self.input_layernorm, self.post_attention_layernorm, self.mlp = decoder.decoder_modules(
+            d_model, config.input, factory_kwargs
         )
-        self.input_layernorm = apply_module_factory_kwargs(
-            self.input_layernorm, factory_kwargs
-        )
-        self.post_attention_layernorm = apply_module_factory_kwargs(
-            self.post_attention_layernorm, factory_kwargs
-        )
-        self.mlp = apply_module_factory_kwargs(self.mlp, factory_kwargs)
+        self.use_swiglu = config.input.mlp_act_fn == "silu"
 
         self.normalize = Normalize()
         if self.att_heads:
@@ -129,7 +127,7 @@ class DoubleMixerBlock(nn.Module):
         **kwargs
     ):
         run_mlp = kwargs.pop("run_mlp_component", True)
-        x = self.input_layernorm(hidden_states)
+        x, _ = residual_norm(self.input_layernorm, hidden_states, training=self.training)
         options = dict(position_ids=position_ids, position_embeddings=position_embeddings,
                        inference_params=inference_params, **kwargs)
         # Both the output projection and visualization use attention-first order.
@@ -141,21 +139,25 @@ class DoubleMixerBlock(nn.Module):
         else:
             r = recurrent["hidden_states"]
             mixed = torch.cat((self.normalize(attention["hidden_states"], r), r), dim=-1)
-        mixed = self.out_proj(mixed).to(hidden_states.dtype)
+        mixed = self.out_proj(mixed)
         outputs = {}
+        if options.get("return_mixer_hidden_states"):
+            outputs["mixer_hidden_states"] = mixed.to(hidden_states.dtype)
         if options.get("return_mixer_matrix"):
             matrices = [part.get("transfer_matrix") for part in branches]
             if any(matrix is None for matrix in matrices):
                 raise ValueError("Retrieval matrices require eager attention and a full sequence")
             outputs["transfer_matrix"] = torch.cat(matrices, dim=1) if len(matrices) > 1 else matrices[0]
         if not run_mlp:
-            return dict(outputs, hidden_states=mixed)
-        hidden_states = hidden_states + mixed
-
-        # Fully Connected
-        residual = hidden_states
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+            return dict(outputs, hidden_states=mixed.to(hidden_states.dtype))
+        hidden_states, residual = residual_norm(
+            self.post_attention_layernorm, mixed, hidden_states, training=self.training
+        )
+        if self.use_swiglu and self.training and hidden_states.is_cuda and not torch.compiler.is_compiling():
+            # Keep projections visible to selective activation checkpointing.
+            hidden_states = swiglu_mlp(self.mlp, hidden_states)
+        else:
+            hidden_states = self.mlp(hidden_states)
         hidden_states = residual + hidden_states
 
         return dict(outputs, hidden_states=hidden_states)

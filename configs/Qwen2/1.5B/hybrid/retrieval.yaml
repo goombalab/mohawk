@@ -1,5 +1,5 @@
 ComponentsConfig:
-  name: LayeredMambaLM
+  name: CausalLM
   input:
     vocab_size: 151936
     tie_embeddings: true

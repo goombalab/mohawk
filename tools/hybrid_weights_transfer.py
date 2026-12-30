@@ -1,6 +1,4 @@
-import os
 import argparse
-import sys
 from pathlib import Path
 
 
@@ -31,14 +29,14 @@ def build_arg_parser():
     return parser
 
 
-if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-    build_arg_parser().print_help()
-    raise SystemExit(0)
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
 
+    prepare_cli(build_arg_parser)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 
@@ -49,21 +47,11 @@ from utils.utils import set_seed
 from utils.config import load_config, Config, apply_env_overrides
 from utils.distributed import get_device
 
-from utils.retrieval import resolve_heads, select_heads
+from utils.retrieval import parse_heads, resolve_heads, select_heads
 
 
 def parse_args():
     return build_arg_parser().parse_args()
-
-
-def parse_heads(heads_arg):
-    if heads_arg is None:
-        return None
-    heads = []
-    for item in heads_arg.split(","):
-        layer_idx, head_idx = item.split(":", 1)
-        heads.append((int(layer_idx), int(head_idx)))
-    return heads
 
 
 def apply_config_env_vars(cfg):
@@ -71,22 +59,11 @@ def apply_config_env_vars(cfg):
     apply_env_overrides(env_vars)
 
 
-def resolve_device(device_arg):
-    if device_arg is not None:
-        if device_arg == "cpu":
-            os.environ["CUDA_VISIBLE_DEVICES"] = ""
-            return torch.device("cpu")
-        if device_arg == "cuda" and not torch.cuda.is_available():
-            raise RuntimeError("Requested --device cuda, but CUDA is unavailable.")
-        return torch.device(device_arg)
-    return get_device()
-
-
 def main():
     args = parse_args()
     cfg = resolve_heads(load_config(args.config))
     apply_config_env_vars(cfg)
-    device = resolve_device(args.device)
+    device = get_device(args.device)
     set_seed(cfg.TrainConfig.seed)
     heads = parse_heads(args.heads)
     if heads is not None:
@@ -97,7 +74,7 @@ def main():
     cfg.ManagementConfig.paths.save_dir = args.output
     with init_logging(cfg):
         teacher = build_n_load_model(cfg.TeacherConfig.dir, device="cpu").model
-        student = init_student(cfg, teacher, mode="inference")
+        student = init_student(cfg, teacher, mode="inference", device=device)
         with torch.no_grad():
             student(input_ids=torch.zeros((1, 1), dtype=torch.long, device=device))
         student.save_weights()

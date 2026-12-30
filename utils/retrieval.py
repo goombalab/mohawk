@@ -25,6 +25,16 @@ HEAD_RANKINGS = {
 
 
 
+def parse_heads(heads_arg):
+    if heads_arg is None:
+        return None
+    heads = []
+    for item in heads_arg.split(","):
+        layer_idx, head_idx = item.split(":", 1)
+        heads.append((int(layer_idx), int(head_idx)))
+    return heads
+
+
 @torch.no_grad()
 def transfer_heads(block, source, heads):
     """Pack selected query heads first, preserving their GQA groups and output columns."""
@@ -91,3 +101,11 @@ def resolve_heads(config, teacher_dir=None):
             ranking = HEAD_RANKINGS[teacher_dir or config.TeacherConfig.dir]
         select_heads(config, ranking)
     return config
+
+
+def experiment_name(cfg):
+    name = cfg.DistillConfig.name
+    if "heads" not in cfg.DistillConfig:
+        return name
+    state = cfg.ComponentsConfig.MixerModel.Blocks[0].ssm_layer.input.d_state
+    return f"{name}-k{cfg.DistillConfig.heads}-d{state}"

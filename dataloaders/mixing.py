@@ -7,7 +7,8 @@ import torch
 from torch.utils.data import IterableDataset
 
 from utils.config import Config, load_config
-from .checkpointing import collate_rows, restore_pending, supports_checkpoints
+from .checkpointing import restore_pending, supports_checkpoints
+from .collators import collate_rows
 
 
 class Rotation:

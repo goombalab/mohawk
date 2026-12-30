@@ -139,3 +139,27 @@ def instruction_stream(monkeypatch, chat_tokenizer, hf_rows):
                   HFDataset=Config(path="local", streaming=True, shuffle_buffer_size=0),
                   Tokenize=Config(tokenizer="fixture", collate_type="instruction",
                                   assistant_only_loss=True, batch_size=2))
+
+
+@pytest.fixture
+def native_checkpoint(tmp_path, chat_tokenizer):
+    import torch
+    from utils.config import Config, load_config
+    from utils.build_model import build_local_model
+    from utils.weights_utils import save_weights
+
+    cfg = load_config("configs/Llama/1B/bases/llama_mamba2.yaml")
+    c = cfg.ComponentsConfig
+    c.input.vocab_size = 32
+    m = c.MixerModel
+    m.input.d_model = 32
+    m.input.n_layer = m.Blocks[0].n_layers = 1
+    m.Blocks[0].input.mlp_intermediate_size = 64
+    ssm = m.Blocks[0].Layer.input
+    ssm.n_qk_heads = ssm.n_v_heads = 4
+    ssm.d_state = ssm.chunk_size = 8
+    cfg.TrainConfig = Config(model_dtype="float32", mixed_precision=False, attn_implementation="eager")
+    model = build_local_model(c, device="cpu", dtype=torch.float32).eval()
+    save_weights(model.state_dict(), tmp_path, tmp_path, config=cfg)
+    chat_tokenizer.save_pretrained(tmp_path)
+    return model, cfg

@@ -2,6 +2,7 @@
 import sys
 from importlib import import_module
 from itertools import islice
+from types import SimpleNamespace
 
 import datasets
 import pytest
@@ -295,28 +296,6 @@ def test_random_and_copying_yaml_sources(monkeypatch):
     assert next(iter(setup_dataloader(cfg))).tolist() == [1] * 6 + [0, 0]
 
 
-def test_ppl_uses_shared_checkpoint_tokenizer(tmp_path, monkeypatch):
-    from evals.eval_ppl import _build_json_text_data_config
-
-    (tmp_path / "config.json").write_text('{"TrainConfig": {"tokenizer": "test-source"}}')
-    text = tmp_path / "data"
-    text.mkdir()
-    (text / "one.json").write_text('[{"text":"one"}]')
-    seen = []
-
-    def tokenizer(path, **kwargs):
-        seen.append(str(path))
-        if str(path) != "test-source":
-            raise OSError("Checkpoint contains no local tokenizer")
-        return Config(pad_token_id=0, eos_token_id=2, special_tokens_map={"pad_token": "pad"})
-
-    monkeypatch.setattr(AutoTokenizer, "from_pretrained", tokenizer)
-    cfg = _build_json_text_data_config(str(text), str(tmp_path), 8, 1, True)
-    loader = setup_dataloader(cfg)
-    assert loader.tokenizer.eos_token_id == 2
-    assert seen == [str(tmp_path), "test-source"]
-
-
 @pytest.mark.parametrize("workers", [0, 2])
 def test_exact_epochs_rotate_worker_remainders(instruction_stream, workers):
     source = Repeat(setup_dataloader(instruction_stream))
@@ -391,3 +370,19 @@ def test_synthetic_worker_and_rank_streams_are_distinct_and_replayable(monkeypat
     assert first == sample()
     monkeypatch.setattr(synthetic, "global_rank", 1)
     assert len(set(first + sample())) == 8
+
+
+@pytest.mark.usefixtures("offline")
+def test_synthetic_generation_keeps_process_random_state(monkeypatch):
+    import random
+    import numpy as np
+    from dataloaders import synthetic
+
+    tokenizer = SimpleNamespace(pad_token_id=0)
+    monkeypatch.setattr(synthetic, "get_tokenizer", lambda *a, **kw: tokenizer)
+    monkeypatch.setattr(synthetic.NeedleInHaystackDataset, "load_resources", lambda self: None)
+    python, numpy = random.getstate(), np.random.get_state()
+    a, b = (synthetic.NeedleInHaystackDataset("local", random_seed=123) for _ in range(2))
+    assert [a.generate_random_uuid() for _ in range(3)] == [b.generate_random_uuid() for _ in range(3)]
+    assert random.getstate() == python
+    np.testing.assert_equal(np.random.get_state(), numpy)

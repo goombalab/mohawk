@@ -9,9 +9,10 @@ import torch
 from torch import nn
 
 from distill.muon import _schedule, hidden_matrix_shapes
-from distill.optimizers import setup_optimizer
+from distill.optimizers import setup_gradients, setup_optimizer
 from distill.schedule import setup_scheduler
-from utils.config import Config
+from utils.build_model import build_local_model
+from utils.config import Config, load_config
 
 
 requires_muon = pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="requires PyTorch Muon")
@@ -230,6 +231,17 @@ def test_batched_shards_match_native_across_resume(tmp_path, offline):
         env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
              "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
     )
+
+
+def test_phi_orientation_freezes():
+    cfg = load_config("configs/Phi/1.5B/phi/matrix_orientation.yaml")
+    with torch.device("meta"):
+        model = build_local_model(cfg.ComponentsConfig, dtype=torch.float32, device="meta", attn_implementation="eager")
+    setup_gradients(model, cfg.OptimizerConfig)
+    for group in ("mlp", "embedding", "final_layernorm", "lm_head"):
+        params = [p for name, p in model.named_parameters() if group in name]
+        assert params and all(not p.requires_grad for p in params)
+    assert any(p.requires_grad for p in model.parameters())
 
 
 if __name__ == "__main__":

@@ -170,13 +170,13 @@ def test_registered_retrieval_restores_best_score_and_train_mode(tmp_path, monke
                  ManagementConfig=Config(paths=Config(save_dir=str(tmp_path))))
     student = SimpleNamespace(config=cfg, model=nn.Linear(1, 1), write_checkpoint_files=lambda directory: None, broadcast=lambda path: path)
     loader = SimpleNamespace(state_dict=lambda: {})
-    first = Evaluator(cfg, loader, student, None)
+    first = Evaluator(cfg, loader, student)
     first.set_step(1)
     assert first.eval()["kv_accuracy"] == 0.75
     assert student.model.training
     first.save()
     cfg.LoadConfig = Config(scheduler=Config(path=str(tmp_path)))
-    resumed = Evaluator(cfg, loader, student, None)
+    resumed = Evaluator(cfg, loader, student)
     resumed.set_step(2)
     assert resumed.eval()["kv_accuracy"] == 0.5
     assert resumed.bests[0]["eval_score"] == 0.75

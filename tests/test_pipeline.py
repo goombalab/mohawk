@@ -13,9 +13,9 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, LlamaConfig, PhiCo
 import run
 from components.registry import Registry
 from distill.distill import prepare_stages
-from distill.utils import setup_gradients
+from distill.optimizers import setup_gradients
 from distill.distill_steps.registry import Registry as step_registry
-from utils.init_model import initialize_from_teacher
+from utils.init_weights import initialize_from_teacher
 from utils.weights_utils import get_model_weights
 from training_wrapper import CentralizedTrainingWrapper
 from components.generation import InferenceParams
@@ -196,6 +196,14 @@ def check_trained_model(recipe, tmp_path):
     ids = torch.arange(12)[None]
     with torch.no_grad():
         full = model(input_ids=ids).logits
+        from unittest.mock import patch
+
+        owner, name = (model, "lm_head") if model.config.input.tie_embeddings else (model.lm_head, "forward")
+        with patch.object(owner, name, wraps=getattr(owner, name)) as project:
+            tail = model(input_ids=ids, num_last_tokens=2)
+        assert project.call_args.args[0].shape[1] == 2
+        assert tail.last_hidden_state.shape[1] == ids.shape[1]
+        torch.testing.assert_close(tail.logits, full[:, -2:])
         if "heads" in model.backbone.config.Blocks[0]:
             illustrated = model(input_ids=ids, output_attentions=True)
             assert len(illustrated.all_transfer_matrices) == len(model.backbone.layers)
@@ -225,7 +233,7 @@ def test_training_through_registered_streams(recipe, streams, tmp_path, monkeypa
 
 @pytest.mark.parametrize("empty_group", [None, "first", "last"])
 def test_assistant_only_hermes_training(tmp_path, monkeypatch, streams, offline, chat_tokenizer, empty_group):
-    from distill.distill_steps import knowledge_distillation
+    from distill.distill_steps import knowledge_distillation, token_supervision
     from evals.evaluator import Evaluator
 
     args = local_pipeline("Llama/1B/pure", tmp_path, streaming=True)
@@ -235,10 +243,12 @@ def test_assistant_only_hermes_training(tmp_path, monkeypatch, streams, offline,
         cfg.Stages[-1].TrainConfig.n_tokens = 76
     cfg.save(args[1])
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
-    weights, evaluate, step = knowledge_distillation.assistant_loss_weights, Evaluator.eval, knowledge_distillation.distill_step
+    weights, evaluate, step = token_supervision.loss_weights, Evaluator.eval, knowledge_distillation.distill_step
     groups, endings, observed = [], [], []
 
     def mask_group(batches):
+        if "assistant_masks" not in batches[0]:
+            return weights(batches)
         groups.append(sum(int(b["attention_mask"].sum()) for b in batches))
         if len(groups) == {"first": 1, "last": 2}.get(empty_group):
             for batch in batches:
@@ -256,7 +266,7 @@ def test_assistant_only_hermes_training(tmp_path, monkeypatch, streams, offline,
             endings.append(self.step)
         return evaluate(self, **kwargs)
 
-    monkeypatch.setattr(knowledge_distillation, "assistant_loss_weights", mask_group)
+    monkeypatch.setattr(token_supervision, "loss_weights", mask_group)
     monkeypatch.setattr(knowledge_distillation, "distill_step", observe_step)
     monkeypatch.setattr(Evaluator, "eval", observe_eval)
     run_cli(monkeypatch, *args)
@@ -472,7 +482,11 @@ def test_plateau_and_checkpoint_resume(tmp_path, monkeypatch, offline):
         torch.testing.assert_close(get_model_weights(str(out / "4-knowledge_distillation")),
                                    get_model_weights(str(resumed.parent / "4-knowledge_distillation")), atol=0, rtol=0)
     torch.testing.assert_close(get_model_weights(str(final)), get_model_weights(str(tmp_path / "resumed")))
-    for name in ("optimizer.pth", "scheduler.pth", "dataloader_state_dict.pth"):
+    loader_file = "dataloader_state_dict.pth"
+    assert torch.load(final / loader_file, weights_only=True) == torch.load(
+        tmp_path / "resumed" / loader_file, weights_only=True
+    )
+    for name in ("optimizer.pth", "scheduler.pth"):
         torch.testing.assert_close(torch.load(final / name, weights_only=True),
                                    torch.load(tmp_path / "resumed" / name, weights_only=True))
 
@@ -560,7 +574,8 @@ def test_released_phi_layout(phi_release):
 
 def test_released_phi_weights(phi_release, monkeypatch, offline):
     from safetensors.torch import save_file
-    from utils.build_model import build_model, get_tokenizer
+    from utils.build_model import build_model
+    from utils.tokenizer import get_tokenizer
 
     directory, release = phi_release
 
@@ -586,14 +601,14 @@ def test_released_phi_weights(phi_release, monkeypatch, offline):
     del weights["lm_head.bias"]
     path.unlink()  # The loaded model can still map the original file.
     save_file(weights, path)
-    with pytest.raises(AssertionError, match="lm_head.bias"):
+    with pytest.raises(ValueError, match=r"Missing keys: .*lm_head.bias"):
         build_n_load_model(str(directory))
 
 
 @pytest.mark.parametrize("release,tied", [("1B", True), ("3B", True), ("8B", True), ("8B-untied", False)])
 def test_cartesia_llamba_release(release, tied, tmp_path, monkeypatch, offline):
     from safetensors.torch import save_file
-    from utils.build_model import get_tokenizer
+    from utils.tokenizer import get_tokenizer
 
     repo = f"cartesia-ai/Llamba-{release}"
     cfg = dict(model_type="llamba", vocab_size=64, tie_embeddings=tied, pad_vocab_size_multiple=8,
@@ -716,13 +731,13 @@ def test_teacher_uses_configurable_weight_filters(tmp_path, offline):
 
 
 def test_schedule_is_shared_by_single_and_multistage_configs(monkeypatch):
-    from distill import utils
-    monkeypatch.setattr(utils, "world_size", 2)
+    from distill import schedule
+    monkeypatch.setattr(schedule, "world_size", 2)
     train = Config(n_tokens=103, effective_batch_size=8)
-    utils.configure_schedule(train, 2, 4)
+    schedule.configure_schedule(train, 2, 4)
     assert (train.steps, train.accumulation_steps) == (3, 2)
     with pytest.raises(ValueError, match="divisible"):
-        utils.configure_schedule(train, 3, 4)
+        schedule.configure_schedule(train, 3, 4)
     path = "configs/Llama/1B/pure/pipeline.yaml"
     args = run._help_parser().parse_args(["--config", path, "--micro-batch", "2"])
     first = prepare_stages(load_config(path), args)[0]
@@ -904,7 +919,7 @@ def test_rng_and_amp_checkpoint_reproduces_next_draws(tmp_path, offline):
     from evals.evaluator import Evaluator
 
     cfg = Config(LoadConfig=Config(scheduler=Config(path=str(tmp_path))), EvalConfig=[])
-    Evaluator(cfg, loader, wrapper, None)
+    Evaluator(cfg, loader, wrapper)
     assert wrapper.scaler.get_scale() == 2
     restore_training_state(tmp_path, wrapper)
     next(iter(loader))
@@ -946,7 +961,7 @@ def test_shared_optimizer_step_skips_overflow_and_restores_schedule(tmp_path):
 
 @pytest.mark.parametrize("previous_skips", [0, 1])
 def test_exact_phase_progress_after_teacher_switch(previous_skips):
-    from distill.utils import data_metrics, phase_complete
+    from distill.schedule import data_metrics, phase_complete
 
     train = Config(steps=3, effective_batch_size=2, n_tokens=76, exact_epochs=True, previous_tokens=52,
                    previous_empty_updates=previous_skips)
@@ -961,7 +976,7 @@ def test_exact_phase_progress_after_teacher_switch(previous_skips):
 def test_final_empty_update_only_runs_pending_end_evaluations():
     from evals.evaluator import Evaluator
 
-    evaluator = Evaluator(Config(EvalConfig=[]), None, None, None)
+    evaluator = Evaluator(Config(EvalConfig=[]), None, None)
     evaluator.set_step(3)
     pending = Config(eval_at_start=False, eval_at_end=True, frequency=5)
     periodic = Config(eval_at_start=False, eval_at_end=True, frequency=3)
@@ -995,7 +1010,7 @@ def test_teacher_forward_and_generate_use_shared_inference_context(wrapper_name,
     pytest.param(1, ["--micro-batch", "16"], [(16, 8), (16, 8)], id="microbatch-override"),
 ])
 def test_rad_llama_stage_settings(monkeypatch, world_size, options, expected):
-    monkeypatch.setattr("distill.utils.world_size", world_size)
+    monkeypatch.setattr("distill.schedule.world_size", world_size)
     path = "configs/Llama/1B/hybrid/pipeline.yaml"
     args = run._help_parser().parse_args(["--config", path, *options])
     stages = prepare_stages(load_config(path, resolve=False), args)
@@ -1017,3 +1032,119 @@ def test_rad_llama_stage_settings(monkeypatch, world_size, options, expected):
     assert [(s.TrainDataConfig.TorchDataLoader.batch_size, s.TrainConfig.accumulation_steps)
             for s in stages] == expected
     assert all(s.TrainConfig.effective_batch_size == 128 for s in stages)
+
+
+@pytest.mark.parametrize("recipe", ["Llama/1B/hybrid", "Qwen2/1.5B/hybrid"])
+def test_retrieval_mixer_outputs_match_projected_branches(recipe, tmp_path, offline):
+    from contextlib import ExitStack
+
+    args = local_pipeline(recipe, tmp_path)
+    cfg = resolve_heads(load_config(args[1]))
+    model = build_local_model(cfg.ComponentsConfig, device="cpu", dtype=torch.float32,
+                              attn_implementation="eager").eval()
+    projected = []
+    with ExitStack() as stack, torch.no_grad():
+        for layer in model.backbone.layers:
+            stack.enter_context(layer.out_proj.register_forward_hook(
+                lambda module, args, out: projected.append(out)))
+        outputs = model(input_ids=torch.arange(6)[None], return_mixer_hidden_states=True)
+    assert len(outputs.all_mixer_outputs) == len(projected) == 3
+    for actual, expected in zip(outputs.all_mixer_outputs, projected, strict=True):
+        torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("objective", ["matrix_orientation", "dpo"])
+def test_standalone_partial_transfer_training(objective, tmp_path, monkeypatch, offline, chat_tokenizer):
+    recipe = "Llama/3B/pure" if objective == "matrix_orientation" else "Llama/1B/pure"
+    args = local_pipeline(recipe, tmp_path)
+    tiny = load_config(args[1])
+    path = f"configs/{recipe}/matrix_orientation.yaml" if objective == "matrix_orientation" else (
+        "configs/Llama/1B/bases/_dpo.yaml")
+    cfg = load_config(path)
+    cfg.ComponentsConfig = tiny.ComponentsConfig
+    cfg.DistillConfig.name = objective
+    cfg.LoadConfig.model[0].path = cfg.TeacherConfig.dir = str(tmp_path / "base")
+    cfg.TrainConfig.effective_batch_size = 2
+    cfg.EvalConfig = []
+    cfg.ManagementConfig.env_vars.WANDB_MODE = "disabled"
+    cfg.ManagementConfig.paths.tmp_dir = str(tmp_path / "tmp")
+    if objective == "matrix_orientation":
+        assert cfg.DistillConfig.head_mapping == "append_group_mean"
+        cfg.TrainDataConfig.PackingDataLoader.max_seq_len = 13
+        cfg.TrainConfig.n_tokens = 52
+    else:
+        import datasets
+
+        args = ["--config", args[1], "--output", str(tmp_path / "out")]
+        chat_tokenizer.save_pretrained(tmp_path / "base")
+        cfg.TrainDataConfig.Tokenize.tokenizer = cfg.TeacherConfig.dir
+        cfg.TrainDataConfig.Tokenize.max_seq_len = 16
+        cfg.TrainConfig.n_tokens = 64
+        pairs = datasets.Dataset.from_dict(dict(prompt=["one"] * 4, chosen=["two"] * 4, rejected=["three"] * 4))
+        monkeypatch.setattr(datasets, "load_dataset", lambda **kw: {"train_prefs": pairs.to_iterable_dataset()})
+    cfg.save(args[1])
+    run_cli(monkeypatch, *args, "--micro-batch", "1")
+    state = torch.load(tmp_path / "out" / "scheduler.pth", weights_only=True)
+    assert state["last_epoch"] == 2
+    assert all(t.isfinite().all() for t in get_model_weights(str(tmp_path / "out")).values())
+
+
+def test_standalone_training_presets_build_with_trainable_parameters(offline):
+    from dataloaders import sequence_length
+
+    for path in sorted(Path("configs").glob("*/*/*/*.yaml")):
+        if path.parent.name in ("base", "bases") or path.name == "pipeline.yaml":
+            continue
+        cfg = load_config(path)
+        if not cfg.get("DistillConfig", {}).get("type") or "ComponentsConfig" not in cfg:
+            continue
+        assert sequence_length(cfg.TrainDataConfig) > 0, path
+        if "optimizer" in cfg.LoadConfig:
+            assert cfg.LoadConfig.optimizer.path, path
+        with torch.device("meta"):
+            model = build_local_model(cfg.ComponentsConfig, device="meta", dtype=torch.float32,
+                                      attn_implementation=cfg.TrainConfig.get("attn_implementation", "eager"))
+        setup_gradients(model, cfg.OptimizerConfig)
+        assert any(p.requires_grad for p in model.parameters()), path
+        if cfg.DistillConfig.type == "matrix_orientation":
+            assert cfg.TeacherConfig.attn_implementation == "eager", path
+            assert all(hasattr(block.mixer, "self_attn") or hasattr(block.mixer, "n_qk_heads")
+                       for block in model.backbone.layers), path
+
+
+def test_retrieval_paths_follow_resolved_geometry(tmp_path):
+    path = "configs/Llama/1B/hybrid/arch_10_dstate_8.yaml"
+    args = run._help_parser().parse_args(["--config", path, "--output", str(tmp_path)])
+    stages = prepare_stages(load_config(path, resolve=False), args)
+    assert all(Path(c.ManagementConfig.paths.save_dir).parent == tmp_path / "retrieval-llama-k10-d8"
+               for c in stages)
+    assert stages[1].LoadConfig.model[0].path == stages[0].ManagementConfig.paths.save_dir
+
+
+def test_phi_orientation_freezes():
+    cfg = load_config("configs/Phi/1.5B/phi/matrix_orientation.yaml")
+    with torch.device("meta"):
+        model = build_local_model(cfg.ComponentsConfig, dtype=torch.float32, device="meta", attn_implementation="eager")
+    setup_gradients(model, cfg.OptimizerConfig)
+    for group in ("mlp", "embedding", "final_layernorm", "lm_head"):
+        params = [p for name, p in model.named_parameters() if group in name]
+        assert params and all(not p.requires_grad for p in params)
+    assert any(p.requires_grad for p in model.parameters())
+
+
+@pytest.mark.skipif(os.getenv("MOHAWK_TEST_FSDP") != "1", reason="opt in to two local workers")
+def test_ddp_full_blocks(tmp_path, offline):
+    args = local_pipeline("Llama/1B/pure", tmp_path)
+    path = Path(args[1])
+    cfg = yaml.safe_load(path.read_text())
+    stage = cfg["Stages"][1]
+    stage["DistillConfig"]["mixer_only"] = False
+    stage["OptimizerConfig"].pop("optimize_weights")
+    stage["TrainConfig"].update(effective_batch_size=4, n_tokens=104)
+    cfg["Stages"] = [stage]
+    for section in ("TrainConfig", "TeacherConfig"):
+        cfg[section]["wrapper_type"] = "ddp"
+    path.write_text(yaml.safe_dump(cfg))
+    run_two_ranks(args)
+    state = get_model_weights(str(tmp_path / "out/llamba-1b/1-hidden_state_alignment"))
+    assert all(torch.isfinite(t).all() for t in state.values())

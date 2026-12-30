@@ -12,12 +12,15 @@ OptimizerConfig:
 
 
 TrainDataConfig:
-  loaders: [RoundRobinLoader, PackingDataLoader, TorchDataLoader]
+  reset: true
+  loaders: [RoundRobinLoader, PackingDataLoader, CycleDataLoader, TorchDataLoader]
   RoundRobinLoader:
     ratio: [5, 1]
     train_data_configs:
     - !load_yaml ./configs/data/c4.yaml
     - !load_yaml ./configs/data/kv_retrieval.yaml
+  CycleDataLoader:
+    num_cycles: !!float inf
   PackingDataLoader:
     max_seq_len: 2048
   TorchDataLoader:

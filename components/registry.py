@@ -8,8 +8,8 @@ def Registry(name):
 
 REGISTRY = {
 
-    # LMHeads
-    "LayeredMambaLM": "components.LMHeads.LayeredMambaLM.LMHeadModel",
+    # Language model
+    "CausalLM": "components.CausalLM.CausalLM",
 
 
     # MixerModels
@@ -26,8 +26,6 @@ REGISTRY = {
 
 
     # Cores
-    "Mamba1": "mamba_ssm.Mamba",
-    "Mamba2": "mamba_ssm.Mamba2",
     "DiscreteMamba2": "components.cores.discrete_mamba2.Mixer",
     "Qwen2Attention": "components.cores.Qwen2Attention.Mixer",
     "LlamaAttention": "components.cores.LlamaAttention.Mixer",

@@ -1,9 +1,9 @@
 """Cache and document boundaries for retained attention and HF teachers."""
-from typing import NamedTuple
 
 import torch
 from transformers import DynamicCache
-from transformers.masking_utils import find_packed_sequence_indices
+
+from components.packing import Packing, sequence_packing
 
 
 ROPE_FIELDS = ("rope_theta", "rope_scaling", "max_position_embeddings", "partial_rotary_factor")
@@ -24,31 +24,6 @@ class CachedAttention(torch.nn.Module):
         return cache["past_key_value"]
 
 
-class Packing(NamedTuple):
-    """Document boundaries shared by teacher, student and checkpoint replay."""
-
-    seq_idx: torch.Tensor | None = None
-    docs: torch.Tensor | None = None
-    cu_seqlens: torch.Tensor | None = None
-    max_seqlen: int | None = None
-
-
-def sequence_packing(positions):
-    if positions is None or positions.size(-1) <= 1:
-        return Packing()
-    positions = torch.atleast_2d(positions)
-    starts = positions[:, 1:] == 0
-    if not starts.any():
-        return Packing()
-    seq_idx = torch.nn.functional.pad(starts, (1, 0)).cumsum(1, dtype=torch.int32)
-    from transformers.modeling_flash_attention_utils import prepare_fa_kwargs_from_position_ids
-
-    # Every row starts a new sequence, even if it begins mid-document.
-    offsets = torch.nn.functional.pad(positions[:, 1:], (1, 0))
-    (cu, _), (maximum, _) = prepare_fa_kwargs_from_position_ids(offsets)
-    return Packing(seq_idx, find_packed_sequence_indices(positions), cu, maximum)
-
-
 def attention_options(positions, dtype, backend, *, past=0, causal=False, packing=None):
     """Use HF variable lengths for FlashAttention and additive masks otherwise."""
     if positions is None:
@@ -61,7 +36,8 @@ def attention_options(positions, dtype, backend, *, past=0, causal=False, packin
     if backend == "flash_attention_2":
         if not packed:
             return {}
-        return dict(cu_seq_lens_q=packing.cu_seqlens, cu_seq_lens_k=packing.cu_seqlens,
+        offsets = packing.offsets(*positions.shape)
+        return dict(cu_seq_lens_q=offsets, cu_seq_lens_k=offsets,
                     max_length_q=packing.max_seqlen, max_length_k=packing.max_seqlen)
     # SDPA infers causality without a dense mask for ordinary prefill.
     # Cached chunks still need the offset diagonal and packed rows need isolation.
@@ -75,9 +51,11 @@ def attention_options(positions, dtype, backend, *, past=0, causal=False, packin
     return {"attention_mask": mask}
 
 
-def teacher_options(teacher, positions, packing=None):
+def teacher_options(teacher, positions, packing=None, *, batch_size=None):
     if positions is None:
         return {}
+    if batch_size is not None:
+        positions = positions.expand(batch_size, -1)
     model = getattr(teacher, "module", teacher)
     backend = getattr(getattr(model, "config", None), "_attn_implementation", None)
     return dict(position_ids=positions, **attention_options(positions, getattr(model, "dtype", torch.float32), backend, packing=packing))

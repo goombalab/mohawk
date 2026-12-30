@@ -78,12 +78,12 @@ class Block(nn.Module):
             position_ids=kwargs.get("position_ids"),
             position_embeddings=kwargs.get("position_embeddings"),
             packing=kwargs.get("packing"),
+            return_transfer_factors=kwargs.get("return_transfer_factors", False),
             return_mixer_matrix=return_mixer_matrix,
             inference_params=inference_params,
         )
-        mixer_outputs["hidden_states"] = mixer_outputs["hidden_states"].to(
-            residual.dtype
-        )
+        if "hidden_states" in mixer_outputs:
+            mixer_outputs["hidden_states"] = mixer_outputs["hidden_states"].to(residual.dtype)
 
         if not run_mlp_component:
             return mixer_outputs

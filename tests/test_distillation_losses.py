@@ -7,14 +7,15 @@ import torch
 
 from components.cores.attention import teacher_options
 from components.cores.discrete_mamba2_ref import materialize_mixer, ssd_minimal_discrete
+from distill import losses, targets as supervision
 from distill.distill_steps import hidden_state_alignment, matrix_orientation, knowledge_distillation
-from distill.distill_steps.matrix_orientation import matrix_target
+from distill.targets import matrix_target
 from utils.config import Config
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 def test_online_soft_target_cross_entropy():
-    from distill.distill_steps.soft_target import SoftTargetLoss
+    from kernels.soft_target_cross_entropy import SoftTargetLoss
 
     for dtype in (torch.bfloat16, torch.float32):
         x, y = torch.randn(2, 5, 128256, device="cuda", dtype=dtype)
@@ -65,14 +66,14 @@ def test_causal_matrix_matches_recurrence_and_gradients():
 
 def test_alignment_reductions_and_soft_targets():
     x = torch.tensor([[[[3., 4.], [0., 0.]], [[0., 0.], [0., 12.]]]])
-    assert matrix_orientation.distance(x, torch.zeros_like(x)).item() == 8.5
-    assert hidden_state_alignment.distance(x, torch.zeros_like(x)).item() == 4.25
-    for objective in (matrix_orientation, hidden_state_alignment):
+    assert losses.matrix_distance(x, torch.zeros_like(x)).item() == 8.5
+    assert losses.hidden_state_distance(x, torch.zeros_like(x)).item() == 4.25
+    for distance in (losses.matrix_distance, losses.hidden_state_distance):
         with pytest.raises(ValueError):
-            objective.distance(x, x[:, :1])
+            distance(x, x[:, :1])
     logits = torch.tensor([[1., 2., -1.], [0., 3., 5.]], requires_grad=True)
     teacher = torch.tensor([[0., 1., 2.], [1., 1., -2.]])
-    loss = knowledge_distillation.cross_entropy(logits, teacher, 1.0)
+    loss = losses.cross_entropy(logits, teacher, 1.0)
     probabilities = teacher.softmax(-1)
     torch.testing.assert_close(loss, -(probabilities * logits.log_softmax(-1)).sum(-1).mean())
     loss.backward()
@@ -102,7 +103,7 @@ def test_llamba_3b_matrix_mapping_stays_within_kv_groups():
     pytest.param(dict(assistant_masks=[[0, 0, 0]]), [[0, 0, 0]], id="empty-reply"),
 ])
 def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected):
-    monkeypatch.setattr(knowledge_distillation, "get_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(losses, "get_device", lambda: torch.device("cpu"))
     mask = torch.tensor(selected, dtype=torch.bool)
     batch = {key: torch.tensor(value) for key, value in fields.items()}
     batch["input_ids"] = torch.zeros_like(mask, dtype=torch.long)
@@ -114,8 +115,8 @@ def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected)
         return SimpleNamespace(logits=logits)
 
     student.module = SimpleNamespace()
-    loss = knowledge_distillation.logit_loss(batch, student, lambda **kw: SimpleNamespace(logits=targets), cfg)
-    reference = knowledge_distillation.cross_entropy(logits[mask], targets[mask], 1.0) if mask.any() else logits.sum() * 0
+    loss = losses.logit_loss(batch, student, lambda **kw: SimpleNamespace(logits=targets), cfg)
+    reference = losses.cross_entropy(logits[mask], targets[mask], 1.0) if mask.any() else logits.sum() * 0
     torch.testing.assert_close(loss, reference)
     expected, = torch.autograd.grad(reference, logits)
     loss.backward()
@@ -124,18 +125,18 @@ def test_distillation_loss_and_gradient_positions(monkeypatch, fields, selected)
 
 
 def test_assistant_weights_count_tokens_across_microbatches_and_ranks(monkeypatch):
-    monkeypatch.setattr(knowledge_distillation, "get_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(supervision, "get_device", lambda: torch.device("cpu"))
     def batch(mask):
         return {"input_ids": torch.zeros(1, len(mask)), "assistant_masks": torch.tensor([mask])}
 
     batches = [batch([0, 1, 1, 1]), batch([0, 0, 0, 1]), batch([0, 0, 0, 0])]
-    assert knowledge_distillation.assistant_loss_weights(batches) == [0.75, 0.25, 0]
-    assert knowledge_distillation.assistant_loss_weights(batches[-1:]) is None
-    monkeypatch.setattr(knowledge_distillation.dist, "is_initialized", lambda: True)
-    monkeypatch.setattr(knowledge_distillation.dist, "all_reduce", lambda tensor: tensor.add_(6))
-    monkeypatch.setattr(knowledge_distillation.dist, "get_world_size", lambda: 2)
-    assert knowledge_distillation.assistant_loss_weights(batches) == [0.6, 0.2, 0]
-    assert knowledge_distillation.assistant_loss_weights(batches[-1:]) == [0.0]
+    assert supervision.loss_weights(batches) == [0.75, 0.25, 0]
+    assert supervision.loss_weights(batches[-1:]) is None
+    monkeypatch.setattr(supervision.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(supervision.dist, "all_reduce", lambda tensor: tensor.add_(6))
+    monkeypatch.setattr(supervision.dist, "get_world_size", lambda: 2)
+    assert supervision.loss_weights(batches) == [0.6, 0.2, 0]
+    assert supervision.loss_weights(batches[-1:]) == [0.0]
 
 
 def test_prompt_only_update_does_not_apply_momentum_or_weight_decay():
@@ -431,7 +432,7 @@ def test_fused_distillation_matches_pytorch(dtype):
             expected = torch.nn.functional.cross_entropy(
                 (logits / temperature).float(), teacher.float().softmax(-1)
             )
-            actual = knowledge_distillation.cross_entropy(logits, teacher, temperature)
+            actual = losses.cross_entropy(logits, teacher, temperature)
         torch.testing.assert_close(actual, expected)
         want, = torch.autograd.grad(expected * 0.25, logits)
         got, = torch.autograd.grad(actual * 0.25, logits)
@@ -441,7 +442,7 @@ def test_fused_distillation_matches_pytorch(dtype):
 def test_packed_recurrent_checkpoint_reuses_padded_boundaries(monkeypatch):
     from torch.utils.checkpoint import checkpoint
     from components.cores import discrete_mamba2
-    from components.cores.attention import sequence_packing
+    from components.packing import sequence_packing
 
     mixer = discrete_mamba2.Mixer(
         8, n_qk_heads=2, n_v_heads=4, norm_cls="layer", d_state=3, chunk_size=4,
@@ -462,12 +463,12 @@ def test_packed_recurrent_checkpoint_reuses_padded_boundaries(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Inductor CUDA fusion")
 def test_fused_residual_norm_preserves_residual_and_gradients():
     from transformers.models.llama.modeling_llama import LlamaRMSNorm
-    from components.blocks.DoubleMixerBlock import _compiled_residual_norm
+    from components.normalization import residual_norm
 
     norm = LlamaRMSNorm(256, eps=1e-5).cuda()
     mixed = torch.randn(2, 32, 256, device="cuda", requires_grad=True)
     for skip in (None, torch.randn_like(mixed, requires_grad=True)):
-        y, residual = _compiled_residual_norm()(norm, mixed, skip)
+        y, residual = residual_norm(norm, mixed, skip, training=True)
         ref = mixed if skip is None else mixed + skip
         torch.testing.assert_close(residual, ref, atol=0, rtol=0)
         torch.testing.assert_close(y, norm(ref))
@@ -508,7 +509,7 @@ def test_sdpa_retained_attention_respects_packing_and_matrix_requests():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Inductor CUDA fusion")
 def test_gate_up_input_gradient_accumulation(monkeypatch):
-    from components.blocks.DoubleMixerBlock import _GateUpProjections, _gated_mlp
+    from components.mlp import _GateUpProjections, swiglu_mlp
     from transformers import LlamaConfig
     from transformers.models.llama.modeling_llama import LlamaMLP
 
@@ -525,10 +526,10 @@ def test_gate_up_input_gradient_accumulation(monkeypatch):
     grad = torch.randn_like(x)
     inputs = (x, *layer.parameters())
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        result = _gated_mlp(layer, x)
+        result = swiglu_mlp(layer, x)
         expected = layer(x)
         with layer.gate_proj.register_forward_hook(lambda *args: args[-1].neg()):
-            torch.testing.assert_close(_gated_mlp(layer, x), layer(x))
+            torch.testing.assert_close(swiglu_mlp(layer, x), layer(x))
     assert calls == [torch.bfloat16]
     torch.testing.assert_close(result, expected)
     actual = torch.autograd.grad(result, inputs, grad)
@@ -541,8 +542,8 @@ def test_gate_up_input_gradient_accumulation(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Inductor CUDA fusion")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_fused_gates_preserve_outputs_and_gradients(dtype):
-    from components._factory import compiled_pointwise
-    from components.blocks.DoubleMixerBlock import _swiglu
+    from utils.compilation import compiled_pointwise
+    from components.mlp import swiglu
     from components.cores.discrete_mamba2 import _skip_gate
 
     def rand(*shape):
@@ -552,7 +553,7 @@ def test_fused_gates_preserve_outputs_and_gradients(dtype):
     y, x, skip, bias = rand(2, 17, 3, 32), rand(2, 17, 3, 32), rand(3), rand(96)
     mixed = y + torch.einsum("h,blhp->blhp", skip, x)
     for fn, inputs, expected in (
-        (_swiglu, (gate, up), torch.nn.functional.silu(gate) * up),
+        (swiglu, (gate, up), torch.nn.functional.silu(gate) * up),
         (_skip_gate, (y, x, skip, gate, bias), mixed.flatten(-2) * torch.nn.functional.silu(gate + bias)),
     ):
         actual = compiled_pointwise(fn)(*inputs)
@@ -566,7 +567,7 @@ def test_fused_gates_preserve_outputs_and_gradients(dtype):
 def test_fla_scan_matches_discrete_recurrence_and_gradients():
     pytest.importorskip("fla.ops.simple_gla")
     from components.cores.discrete_mamba2 import _fla_scan
-    from components.cores.attention import sequence_packing
+    from components.packing import sequence_packing
 
     gen = torch.Generator(device="cuda").manual_seed(42)
     for heads in (29, 30, 31, 32):
@@ -598,7 +599,7 @@ def test_fla_scan_matches_discrete_recurrence_and_gradients():
 def test_fla_packed_mixer_isolates_documents_and_preserves_fallback(monkeypatch):
     simple_gla = pytest.importorskip("fla.ops.simple_gla")
     from components.cores import discrete_mamba2 as core
-    from components.cores.attention import sequence_packing
+    from components.packing import sequence_packing
 
     mixer = core.Mixer(
         128, n_v_heads=2, d_state=64, norm_cls="layer", device="cuda",
@@ -634,7 +635,7 @@ def test_fla_packed_mixer_isolates_documents_and_preserves_fallback(monkeypatch)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires Triton")
 def test_chunked_projection_matches_dense_tied_gradients():
-    from distill.distill_steps.soft_target import ProjectedSoftTargetLoss
+    from kernels.soft_target_cross_entropy import ProjectedSoftTargetLoss
 
     torch.manual_seed(17)
     weight = torch.nn.Parameter(torch.randn(256, 64, device="cuda", dtype=torch.bfloat16) * 0.02)
@@ -647,7 +648,7 @@ def test_chunked_projection_matches_dense_tied_gradients():
         if chunk:
             loss = ProjectedSoftTargetLoss.apply(hidden, weight, target, teacher_weight, chunk)
         else:
-            loss = knowledge_distillation.cross_entropy(hidden @ weight.T, target @ teacher_weight.T, 1.0)
+            loss = losses.cross_entropy(hidden @ weight.T, target @ teacher_weight.T, 1.0)
         return loss, *torch.autograd.grad(loss / 2, (hidden, weight))
 
     expected = evaluate(0)
@@ -669,17 +670,21 @@ def test_chunked_projection_autocast_and_teacher_hook_cleanup():
     tokens = torch.arange(128, device="cuda").view(2, 64)
     weight = torch.nn.Parameter(torch.randn(256, 64, device="cuda") * 0.02)
 
-    def student(input_ids, projection_loss, **kwargs):
-        with torch.autocast("cuda", torch.bfloat16):
-            hidden = torch.nn.functional.embedding(input_ids, weight)
-            return SimpleNamespace(loss=projection_loss(hidden, weight))
+    class Student(torch.nn.Module):
+        def forward(self, input_ids, **kwargs):
+            return SimpleNamespace(last_hidden_state=self.backbone.embedding(input_ids))
 
-    actual = knowledge_distillation._projected_loss(student, teacher, tokens, None, None, 48)
+    module = Student()
+    module.backbone = torch.nn.Module()
+    module.backbone.embedding = torch.nn.Embedding(256, 64, device="cuda")
+    module.backbone.embedding.weight = weight
+    student = CentralizedTrainingWrapper(model=module, mixed_precision=True)
+    actual = losses._projected_loss(student, teacher, tokens, None, None, 48)
     assert not model.model.norm._forward_hooks
     logits = teacher(input_ids=tokens, use_cache=False).logits.flatten(0, 1)
     with torch.autocast("cuda", torch.bfloat16):
         hidden = torch.nn.functional.embedding(tokens, weight)
-        expected = knowledge_distillation.cross_entropy((hidden @ weight.T).flatten(0, 1), logits, 1.0)
+        expected = losses.cross_entropy((hidden @ weight.T).flatten(0, 1), logits, 1.0)
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(torch.autograd.grad(actual, weight), torch.autograd.grad(expected, weight))
 
@@ -687,7 +692,7 @@ def test_chunked_projection_autocast_and_teacher_hook_cleanup():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton")
 def test_chunked_projection_never_allocates_full_logit_gradient():
     from torch.utils._python_dispatch import TorchDispatchMode
-    from distill.distill_steps.soft_target import ProjectedSoftTargetLoss
+    from kernels.soft_target_cross_entropy import ProjectedSoftTargetLoss
 
     rows, width, vocab, chunk = 513, 128, 1024, 128
     generator = torch.Generator(device="cuda").manual_seed(42)
@@ -698,7 +703,7 @@ def test_chunked_projection_never_allocates_full_logit_gradient():
     hidden = rand(rows, width).requires_grad_()
     weight = (rand(vocab, width) * 0.02).requires_grad_()
     target, teacher_weight = rand(rows, width), rand(vocab, width) * 0.02
-    reference = knowledge_distillation.cross_entropy(hidden @ weight.T, target @ teacher_weight.T, 1.0)
+    reference = losses.cross_entropy(hidden @ weight.T, target @ teacher_weight.T, 1.0)
     expected = torch.autograd.grad(reference / 2, (hidden, weight))
 
     class CheckWorkspace(TorchDispatchMode):
@@ -717,25 +722,25 @@ def test_chunked_projection_never_allocates_full_logit_gradient():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA BF16")
 def test_teacher_rms_fused_and_fallback(monkeypatch):
-    from components.blocks import teacher_rms
-    from components.blocks.DoubleMixerBlock import _teacher_norm
+    from kernels import residual_rmsnorm as triton_rmsnorm
+    from components.normalization import residual_rmsnorm
     from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
     calls = []
-    kernel = teacher_rms.teacher_rms
+    kernel = triton_rmsnorm.residual_rmsnorm
 
     def record(x, *args):
         calls.append(x.shape)
         return kernel(x, *args)
 
-    monkeypatch.setattr(teacher_rms, "teacher_rms", record)
+    monkeypatch.setattr(triton_rmsnorm, "residual_rmsnorm", record)
     with torch.no_grad():
         for rows, width in [(97, 512), (32, 128), (15, 512), (32, 384)]:
             norm = LlamaRMSNorm(width, eps=1e-5).cuda().bfloat16()
             x = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
             r = torch.randn_like(x)
             r[0] = -x[0]
-            out, skip = _teacher_norm(norm, x, r)
+            out, skip = residual_rmsnorm(norm, x, r)
             torch.testing.assert_close(skip, x + r, atol=0, rtol=0)
             torch.testing.assert_close(out, norm(x + r), atol=0, rtol=0)
     assert calls == [(97, 512), (32, 128)]
@@ -756,3 +761,60 @@ def test_fused_branch_gradients_at_zero_variance():
     grad = torch.autograd.grad(actual, inputs, upstream)
     assert all(torch.isfinite(g).all() for g in grad)
     torch.testing.assert_close(grad, torch.autograd.grad(expected, inputs, upstream))
+
+
+def test_padded_alignment_ignores_padding_in_loss_and_gradient(offline):
+    mask = torch.tensor([[True, True, False]])
+    for fn, shape, valid in (
+        (losses.hidden_state_distance, (1, 3, 4), (slice(None), slice(2))),
+        (losses.matrix_distance, (1, 2, 3, 3), (..., slice(2), slice(2))),
+    ):
+        x = torch.randn(shape, requires_grad=True)
+        target = torch.randn(shape)
+        expected = fn(x[valid], target[valid])
+        actual = fn(x, target, mask)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(torch.autograd.grad(actual, x)[0], torch.autograd.grad(expected, x)[0])
+
+
+def test_kd_weights_count_unshifted_valid_logits(offline):
+    from distill.distill_steps.registry import Registry
+
+    step = Registry(Config(type="knowledge_distillation"))
+    batches = [{"input_ids": torch.zeros(1, 3), "attention_mask": torch.tensor([mask])}
+               for mask in ([1, 0, 0], [1, 1, 1], [0, 0, 0])]
+    update = step.microbatches(iter(batches), Config(accumulation_steps=3), None)
+    assert [options["loss_weight"] for _, options in update] == [0.25, 0.75, 0]
+
+
+def test_shared_positions_expand_flash_offsets_for_student_and_teacher():
+    from components.cores.attention import attention_options
+    from components.packing import sequence_packing
+
+    positions = torch.tensor([[0, 1, 0, 1]])
+    packing = sequence_packing(positions)
+    backend = "flash_attention_2"
+    teacher = SimpleNamespace(config=Config(_attn_implementation=backend))
+    for options in (attention_options(positions.expand(2, -1), torch.bfloat16, backend, packing=packing),
+                    teacher_options(teacher, positions, packing, batch_size=2)):
+        for side in ("q", "k"):
+            assert options[f"cu_seq_lens_{side}"].tolist() == [0, 2, 4, 6, 8]
+            assert options[f"max_length_{side}"] == 2
+
+
+def test_instruction_update_uses_global_response_count_and_reduced_perplexity(offline):
+    from distill.distill_steps.registry import Registry
+
+    cfg = Config(DistillConfig=Config(type="instruction_tuning"), TrainConfig=Config(accumulation_steps=2))
+    step = Registry(cfg.DistillConfig)
+    batches = [dict(input_ids=torch.tensor([[1]]), response_ids=torch.zeros(1, 3, dtype=torch.long),
+                    response_mask=torch.arange(3)[None] < n) for n in (1, 3)]
+    logits = torch.randn(4, 4, requires_grad=True)
+    student = ResponseModel(logits)
+    scores = []
+    for batch, kwargs in step.microbatches(iter(batches), cfg.TrainConfig, student, cfg=cfg):
+        scores.extend(step(batch, student, None, cfg, tokenizer=None, **kwargs))
+        student.loss.backward()
+    expected = torch.nn.functional.cross_entropy(logits[[1, 1, 0, 0]], torch.zeros(4, dtype=torch.long))
+    torch.testing.assert_close(logits.grad, torch.autograd.grad(expected, logits)[0])
+    torch.testing.assert_close(step.finalize_score(sum(scores)), expected.exp())

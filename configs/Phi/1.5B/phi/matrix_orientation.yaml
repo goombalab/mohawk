@@ -8,10 +8,9 @@ DistillConfig:
   type: matrix_orientation
 
 OptimizerConfig:
-  freeze: ["mlp", "embedding", "final_layernorm", "lm_head"] # for DDP optimizer
+  optimize_weights:
+    black_list: ["mlp", "embedding", "final_layernorm", "lm_head"]
 
-TrainConfig:
-  mixed_precision: false
 TrainDataConfig:
   TorchDataLoader:
     batch_size: 2

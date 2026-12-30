@@ -1,11 +1,11 @@
-"""BF16 teacher RMSNorm with PyTorch's vectorized FP32 mean reduction."""
+"""BF16 residual RMSNorm with PyTorch's vectorized FP32 mean reduction."""
 import torch
 import triton
 import triton.language as tl
 
 
 @triton.jit
-def _residual_rms(X, R, W, Y, Skip, eps, WIDTH: tl.constexpr):
+def residual_rmsnorm_kernel(X, R, W, Y, Skip, eps, WIDTH: tl.constexpr):
     row = tl.program_id(0).to(tl.int64) * WIDTH
     # One warp per row. Accumulate the four elements per lane separately,
     # in the same order as ATen's vectorized contiguous float reduction.
@@ -32,12 +32,12 @@ def _residual_rms(X, R, W, Y, Skip, eps, WIDTH: tl.constexpr):
         tl.store(Y + row + cols, y)
 
 
-def teacher_rms(x, residual, weight, eps):
+def residual_rmsnorm(x, residual, weight, eps):
     skip = torch.empty_like(x) if residual is not None else x
     result = torch.empty_like(x)
     width = x.size(-1)
     with torch.cuda.device(x.device):
-        _residual_rms[(x.numel() // width,)](
+        residual_rmsnorm_kernel[(x.numel() // width,)](
             x, residual, weight, result, skip, eps, width, num_warps=1,
         )
     return result, skip

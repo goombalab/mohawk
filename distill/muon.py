@@ -47,6 +47,22 @@ class MuonAdamW(torch.optim.Optimizer):
             groups.extend(self.adam.param_groups)
         super().__init__(groups, defaults)
 
+    def gather_sharded_state(self, gather):
+        # FSDP gathers one tensor per state key across an entire flat block.
+        # Give both groups the same layout only during this collective. Never
+        # materialize a second momentum matrix in the live optimizer.
+        local = self.state_dict()
+        for key, values in local["state"].items():
+            if "momentum_buffer" in values:
+                buf = values["momentum_buffer"]
+                local["state"][key] = {"exp_avg": buf, "exp_avg_sq": buf.new_zeros(()).expand_as(buf)}
+        full = gather(optim_state_dict=local)
+        if full:
+            for name in full["param_groups"][0]["params"]:
+                if name in full["state"]:
+                    full["state"][name] = {"momentum_buffer": full["state"][name]["exp_avg"]}
+        return full
+
     def load_state_dict(self, state_dict):
         if "ns_steps" not in state_dict["param_groups"][0]:
             raise ValueError("Cannot restore AdamW state into Muon")

@@ -223,13 +223,13 @@ def test_validation_isolated_across_worker_layouts(sharded_stream):
         assert seen == set(range(1, 101)) - set(held_out)
 
 
-def test_multiworker_synthetic_source_without_checkpoint_support():
+def test_multiworker_synthetic_source_checkpoint_resume():
     class Tokenizer:
         special_tokens_map = {"pad_token": "pad"}
 
         def __call__(self, texts, **kwargs):
             assert "Memorize the following dictionary" in texts[0]
-            return {"input_ids": torch.tensor([[1, 2]])}
+            return {"input_ids": torch.tensor([[sum(texts[0].encode()), len(texts[0])]])}
 
     cfg = load_config("configs/data/kv_retrieval.yaml", resolve=False).TrainDataConfig
     cfg.Tokenize.tokenizer = Tokenizer()
@@ -237,9 +237,14 @@ def test_multiworker_synthetic_source_without_checkpoint_support():
     cfg.loaders.append("TorchDataLoader")
     cfg.TorchDataLoader = Config(num_workers=2)
     loader = setup_dataloader(cfg)
-    assert next(iter(loader))["input_ids"].flatten().tolist() == [1, 2]
-    with pytest.raises(NotImplementedError):
-        loader.state_dict()
+    batches = iter(loader)
+    next(batches)
+    state = loader.state_dict()
+    expected = list(islice(batches, 4))
+    assert len({tuple(batch["input_ids"].flatten().tolist()) for batch in expected}) > 1
+    resumed = setup_dataloader(cfg)
+    resumed.load_state_dict(state)
+    torch.testing.assert_close(list(islice(resumed, 4)), expected)
 
 
 def test_original_round_robin_yaml_with_real_collators(monkeypatch):
@@ -371,3 +376,18 @@ def test_mixture_schedule_matches_iteration_for_partial_rotations():
         for i in range(count):
             row[rotation.source(i)] += 1
     assert list(rotation.shares(counts)) == list(map(list, zip(*expected)))
+
+
+def test_synthetic_worker_and_rank_streams_are_distinct_and_replayable(monkeypatch):
+    from dataloaders import synthetic
+
+    def sample():
+        dataset = synthetic.KVRetrieval(num_pairs=3, seed=42)
+        return list(islice(torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2), 4))
+
+    monkeypatch.setattr(synthetic, "world_size", 2)
+    monkeypatch.setattr(synthetic, "global_rank", 0)
+    first = sample()
+    assert first == sample()
+    monkeypatch.setattr(synthetic, "global_rank", 1)
+    assert len(set(first + sample())) == 8

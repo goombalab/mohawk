@@ -12,9 +12,6 @@ TrainDataConfig:
 TrainConfig:
   effective_batch_size: 64  # don't divide by n_gpus
 
-OptimizerConfig:
-  lr: 1.0e-07
-
 ComponentsConfig:
   input: {vocab_size: 128256, tie_embeddings: false, pad_vocab_size_multiple: 8, lm_head_bias: false}
 

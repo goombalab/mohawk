@@ -7,22 +7,61 @@ from collections import OrderedDict
 
 import numpy as np
 import torch
-from torch.utils.data import IterableDataset
+from torch.utils.data import IterableDataset, get_worker_info
 
-from utils.build_model import get_tokenizer
+from utils.distributed import global_rank, world_size
+from utils.tokenizer import get_tokenizer
 
 
-class KVRetrieval(IterableDataset):
+class _SyntheticDataset(IterableDataset):
+    """Give each rank and worker a repeatable stream independent of global RNGs."""
+
+    def __init__(self, seed):
+        super().__init__()
+        self.seed = seed
+        self._stream = None
+        self._prepare_worker()
+
+    def _prepare_worker(self):
+        worker = get_worker_info()
+        index = worker.id if worker else 0
+        stream = global_rank + world_size * index
+        if stream != self._stream:
+            self._seed((self.seed + stream) % (1 << 64))
+            self._stream = stream
+        return index, worker.num_workers if worker else 1
+
+    def _seed(self, seed):
+        self.random = random.Random(seed)
+
+
+class KVRetrieval(_SyntheticDataset):
     def __init__(self, num_pairs=20, seed=0, **kwargs):
+        super().__init__(seed)
+        self.num_pairs = num_pairs
+        self.numbers = list(range(100))
+
+    def _seed(self, seed):
         from wonderwords import RandomWord
 
-        self.num_pairs = num_pairs
-        self.seed = seed
-        self.words = RandomWord(rng=random.Random(seed))
-        self.numbers = list(range(100))
-        self.random = random.Random(seed)  # Create an isolated random instance
+        super()._seed(seed)
+        self.word_rng = random.Random(seed)
+        self.words = RandomWord(rng=self.word_rng)
+
+    def state_dict(self):
+        self._prepare_worker()
+        return dict(layout=(self._stream, self.num_pairs, self.seed), values=self.random.getstate(),
+                    words=self.word_rng.getstate())
+
+    def load_state_dict(self, state):
+        self._prepare_worker()
+        if state["layout"] != (self._stream, self.num_pairs, self.seed):
+            raise ValueError("KV retrieval stream differs from checkpoint")
+        self.random.setstate(state["values"])
+        self.word_rng.setstate(state["words"])
 
     def __iter__(self):
+        self._prepare_worker()
         while True:
             yield self.generate_example()
 
@@ -45,7 +84,7 @@ class KVRetrieval(IterableDataset):
         return question
 
 
-class NeedleInHaystackDataset(IterableDataset):
+class NeedleInHaystackDataset(_SyntheticDataset):
     def __init__(
         self,
         tokenizer_name: str,
@@ -63,7 +102,7 @@ class NeedleInHaystackDataset(IterableDataset):
         local_files_only: bool = False,
         **kwargs
     ):
-        super().__init__()
+        super().__init__(random_seed)
         self.max_seq_len = max_seq_len
         self.tokens_to_generate = tokens_to_generate
         self.tokenizer = get_tokenizer(tokenizer_name, local_files_only=local_files_only)
@@ -85,12 +124,7 @@ class NeedleInHaystackDataset(IterableDataset):
         self.num_needle_k = max(num_needle_k, num_needle_q)
         self.num_needle_v = num_needle_v
         self.num_needle_q = num_needle_q
-        self.random_seed = random_seed
         self.remove_newline_tab = remove_newline_tab
-
-        # Set random seeds
-        random.seed(self.random_seed)
-        np.random.seed(self.random_seed)
 
         # Load resources
         self.load_resources()
@@ -137,14 +171,14 @@ class NeedleInHaystackDataset(IterableDataset):
     def generate_random_number(self, num_digits=7):
         lower_bound = 10 ** (num_digits - 1)
         upper_bound = 10 ** num_digits - 1
-        return str(random.randint(lower_bound, upper_bound))
+        return str(self.random.randint(lower_bound, upper_bound))
 
     def generate_random_word(self):
-        word = random.choice(self.words)
+        word = self.random.choice(self.words)
         return word
 
     def generate_random_uuid(self):
-        return str(uuid.UUID(int=random.getrandbits(128), version=4))
+        return str(uuid.UUID(int=self.random.getrandbits(128), version=4))
 
     def generate_random(self, type_needle):
         if type_needle == 'numbers':
@@ -164,7 +198,7 @@ class NeedleInHaystackDataset(IterableDataset):
 
             document_sents = sent_tokenize(text.strip())
             random_positions = sorted([int(len(document_sents) * (depth / 100))
-                                       for depth in random.sample(self.DEPTHS, len(needles))])
+                                       for depth in self.random.sample(self.DEPTHS, len(needles))])
             insertion_positions = [0] + random_positions + [len(document_sents)]
             document_sents_list = []
             for i in range(1, len(insertion_positions)):
@@ -185,7 +219,7 @@ class NeedleInHaystackDataset(IterableDataset):
                     ) for _ in range(num_haystack)
                 ]
 
-            indexes = sorted(random.sample(range(num_haystack), len(needles)), reverse=True)
+            indexes = sorted(self.random.sample(range(num_haystack), len(needles)), reverse=True)
             for index, element in zip(indexes, needles):
                 sentences.insert(index, element)
             context = "\n".join(sentences)
@@ -206,13 +240,13 @@ class NeedleInHaystackDataset(IterableDataset):
                     f"One of the special magic {self.type_needle_v} for {key} is: {v}."
                 )
             values.append(value_list)
-        random.shuffle(needles)
+        self.random.shuffle(needles)
 
         # Generate context
         context = self.create_context(num_haystack, needles)
 
         # Query and Answer
-        indices = random.sample(range(self.num_needle_k), self.num_needle_q)
+        indices = self.random.sample(range(self.num_needle_k), self.num_needle_q)
         queries = [keys[i] for i in indices]
         answers = [a for i in indices for a in values[i]]
         if len(queries) > 1:
@@ -238,6 +272,7 @@ class NeedleInHaystackDataset(IterableDataset):
         return input_text, answers
 
     def __iter__(self):
+        self._prepare_worker()
         while True:
             num_haystack = self.num_haystack
             while num_haystack > 0:
@@ -262,7 +297,7 @@ class NeedleInHaystackDataset(IterableDataset):
             yield {"input_ids": input_ids, "response_ids": response_ids}
 
 
-class CopyingTaskDataset(IterableDataset):
+class CopyingTaskDataset(_SyntheticDataset):
     def __init__(
         self,
         tokenizer_name: str,
@@ -270,7 +305,7 @@ class CopyingTaskDataset(IterableDataset):
         local_files_only: bool = False,
         **kwargs
     ):
-        super().__init__()
+        super().__init__(kwargs.get("seed", torch.initial_seed()))
         self.max_seq_len = max_seq_len
         self.tokenizer = get_tokenizer(tokenizer_name, local_files_only=local_files_only)
 
@@ -293,21 +328,23 @@ class CopyingTaskDataset(IterableDataset):
         return torch.cat([tokens, torch.tensor([self.pad_token_id] * (self.max_seq_len - tokens.size(0)))])
 
     def __iter__(self):
+        self._prepare_worker()
         while True:
             elements = []
             while len(self.to_tokens(elements)) < self.max_seq_len:
-                elements.append(random.randint(0, 9))
+                elements.append(self.random.randint(0, 9))
             elements.pop()
 
             yield self.pad_tokens(self.to_tokens(elements))
 
 
-class RandomDataLoader(IterableDataset):
+class RandomDataLoader(_SyntheticDataset):
     def __init__(self, data_cfg, split="train", **kwargs):
         self.tokenizer = get_tokenizer(
             data_cfg.tokenizer,
             local_files_only=data_cfg.get("local_files_only", False),
         )
+        super().__init__(data_cfg.get("seed", torch.initial_seed()))
         self.vocab_size = self.tokenizer.vocab_size
         special_tokens_map = self.tokenizer.special_tokens_map
         for key, value in special_tokens_map.items():
@@ -318,12 +355,16 @@ class RandomDataLoader(IterableDataset):
         self.num_samples = int(self.n_tokens // self.max_seq_len)
         self.batch_size = data_cfg[split]["batch_size"]
 
+    def _seed(self, seed):
+        self.generator = torch.Generator().manual_seed(seed)
+
     def __iter__(self):
+        index, workers = self._prepare_worker()
         num_batches = int(self.num_samples // self.batch_size)
-        for _ in range(num_batches):
+        for _ in range(index, num_batches, workers):
             yield {
                 "input_ids": torch.randint(
-                    0, self.vocab_size, (self.batch_size, self.max_seq_len)
+                    0, self.vocab_size, (self.batch_size, self.max_seq_len), generator=self.generator
                 )
             }
 

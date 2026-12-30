@@ -3,7 +3,6 @@ import contextlib
 import torch.distributed as torch_dist
 from torch.nn.parallel.distributed import DistributedDataParallel
 
-from utils.distributed import local_rank
 from utils.logging import logger
 
 from .BaseTrainingWrapper import BaseTrainingWrapper
@@ -31,7 +30,7 @@ class DDPTrainingWrapper(BaseTrainingWrapper):
         assert hasattr(self, "_model"), "Model not initialized."
         kwargs = {}
         if self.device.type == "cuda":
-            kwargs.update(device_ids=[local_rank], output_device=local_rank)
+            kwargs.update(device_ids=[self.device.index], output_device=self.device.index)
         # Some distill steps (e.g. matrix orientation) only backprop through a subset of
         # the model's parameters, so DDP's reducer needs to know to expect
         # missing grads. Default to False to preserve the perf path.

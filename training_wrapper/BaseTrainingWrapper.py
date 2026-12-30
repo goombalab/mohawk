@@ -19,7 +19,7 @@ class BaseTrainingWrapper:
 
     def __init__(self, config=None, model=None, optimizer=None, scheduler=None, mode="train",
                  compile_model=False, model_dtype=torch.float32, mixed_precision=False,
-                 weights_from_rank0=False, **kwargs):
+                 weights_from_rank0=False, device=None, **kwargs):
         if mode not in ("train", "inference"):
             raise ValueError(f"Invalid mode: {mode}")
         self._model = model
@@ -28,7 +28,7 @@ class BaseTrainingWrapper:
         self.scheduler = scheduler
         self.mode = mode
         self.scaler = None
-        self.device = get_device()
+        self.device = get_device(device)
         self.compile_model = compile_model
         self.model_dtype = getattr(torch, model_dtype) if isinstance(model_dtype, str) else model_dtype
         self.mixed_precision = mixed_precision and self.model_dtype != torch.bfloat16
@@ -64,7 +64,7 @@ class BaseTrainingWrapper:
             dist.broadcast(tensor, src=0)
 
     def _setup_gradients(self):
-        from distill.utils import setup_gradients
+        from distill.optimizers import setup_gradients
 
         if self.mode == "train":
             setup_gradients(self._model, self.config.OptimizerConfig)
@@ -104,7 +104,7 @@ class BaseTrainingWrapper:
         )
 
     def _restore_scheduler(self, load_cfg):
-        from distill.utils import load_scheduler
+        from utils.weights_utils import load_scheduler
 
         if hasattr(load_cfg, "scheduler"):
             scheduler_state = load_scheduler(load_cfg.scheduler)
@@ -119,13 +119,14 @@ class BaseTrainingWrapper:
 
     def _setup_optimizer(self):
         """Initialize after wrapping. FSDP handles sharded state separately."""
-        from distill.utils import setup_optimizer, setup_scheduler
+        from distill.optimizers import setup_optimizer
+        from distill.schedule import setup_scheduler
 
         if self.mode != "train":
             return
         train = self.config.TrainConfig
         options = self.config.OptimizerConfig
-        self.optimizer = setup_optimizer(self._model, options, getattr(self, "_matrix_shapes", None))
+        self.optimizer = setup_optimizer(self._model, options, getattr(self, "_optimizer_metadata", None))
         self.scheduler = setup_scheduler(self.optimizer, options, train.n_batches // train.get("accumulation_steps", 1))
         load = self.config.get("LoadConfig")
         if load and load.get("optimizer"):
@@ -134,7 +135,9 @@ class BaseTrainingWrapper:
             self._restore_scheduler(load)
 
     def _restore_optimizer(self, path):
-        self.optimizer.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+        from utils.weights_utils import load_optimizer_state
+
+        self.optimizer.load_state_dict(load_optimizer_state(path))
 
     def backward(self, loss):
         if self.mode == "inference":
@@ -156,9 +159,15 @@ class BaseTrainingWrapper:
         self.optimizer.zero_grad()
         self.scheduler.empty_updates = getattr(self.scheduler, "empty_updates", 0) + 1
 
+    def _invalid_gradients(self):
+        return False
+
     def step(self):
         if self.mode == "inference":
             raise RuntimeError("Cannot step optimizer in inference mode")
+        if self._invalid_gradients():
+            self.skip_update()
+            return
         scaler = self.scaler
         if scaler is None:
             self.optimizer.step()

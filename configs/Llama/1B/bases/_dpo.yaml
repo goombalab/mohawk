@@ -6,6 +6,7 @@ LOAD:
 - ./configs/management.yaml
 
 DistillConfig:
+  name: llama-dpo
   type: dpo
   beta: 0.1  # DPO temperature parameter (typical range: 0.1-0.5)
 
@@ -17,14 +18,14 @@ TrainConfig:
   init_fn: eager # lazy, eager
   
 TrainDataConfig:
-  loaders: [RoundRobinLoader, PackingDataLoader, TorchDataLoader]
-  RoundRobinLoader:
-    train_data_configs:
-    # Example: Use a preference dataset
-    # - !load_yaml ./configs/data/preference_dataset.yaml
-    # For now, you'll need to create a preference dataset config
-    - !load_yaml ./configs/data/fineweb_edu.yaml
-  PackingDataLoader:
+  loaders: [HFDataset, Tokenize, TorchDataLoader]
+  HFDataset:
+    path: HuggingFaceH4/ultrafeedback_binarized
+    split: train_prefs
+    streaming: true
+  Tokenize:
+    tokenizer: ${TeacherConfig.dir}
+    collate_type: preference
     max_seq_len: 2048
   TorchDataLoader:
     num_workers: 0
@@ -41,5 +42,3 @@ EvalConfig:
   tasks: ["arc_challenge", "arc_easy", "hellaswag", "piqa", "winogrande", "openbookqa", "mmlu"]
   enable_tqdm: false
   save_latest: true
-
-

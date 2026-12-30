@@ -1,7 +1,4 @@
-import os
-
 import torch
-from utils.config import checkpoint_dir
 from utils.logging import logger
 from utils.distributed import world_size
 from transformers import get_constant_schedule, get_wsd_schedule
@@ -80,7 +77,7 @@ def setup_scheduler(optimizer, opt_cfg, total_grad_steps):
         \n - Decay Steps: {decay_steps} ({(decay_steps/total_grad_steps)*100:.2f}% of total steps) \
         \n - Total Grad Steps: {total_grad_steps}"
     )
-    
+
     name = scheduler_cfg.name
     if name == "constant":
         scheduler = get_constant_schedule(optimizer)
@@ -120,93 +117,3 @@ def setup_scheduler(optimizer, opt_cfg, total_grad_steps):
     scheduler.num_steps = total_grad_steps
 
     return scheduler
-
-def load_scheduler(load_cfg):
-    """
-    Load scheduler state from a checkpoint.
-    """
-
-    path = checkpoint_dir(load_cfg.path) / "scheduler.pth"
-
-    # Get scheduler state
-    if not os.path.exists(path):
-        raise ValueError(f"Scheduler state not found at {path}")
-
-    return torch.load(f=path, map_location="cpu")
-
-
-def setup_optimizer(model, opt_cfg, matrix_shapes=None):
-    if opt_cfg.optimizer == "Muon":
-        from distill.muon import MuonAdamW
-
-        return MuonAdamW(model, opt_cfg, matrix_shapes)
-
-    optimizer_cls = getattr(torch.optim, opt_cfg.optimizer)
-
-    optimizer = optimizer_cls(
-        params=[p for p in model.parameters() if p.requires_grad],
-        lr=opt_cfg.lr,
-        betas=tuple(opt_cfg.betas),
-        eps=opt_cfg.eps,
-        weight_decay=opt_cfg.weight_decay,
-    )
-
-    logger.info(f"Optimizer configuration: {optimizer}")
-
-    return optimizer
-
-
-def setup_gradients(model, opt_cfg):
-    """
-    Set gradients to zero.
-    """
-    
-    black_list = opt_cfg.optimize_weights.black_list
-    white_list = opt_cfg.optimize_weights.white_list
-    assert black_list is None or white_list is None, "Cannot have both black_list and white_list"
-
-    if white_list is not None:
-        for name, param in model.named_parameters():
-            if any([p in name for p in white_list]):
-                param.requires_grad_(True)
-            else:
-                param.requires_grad_(False)
-    elif black_list is not None:
-        for name, param in model.named_parameters():
-            if any([p in name for p in black_list]):
-                param.requires_grad_(False)
-            else:
-                param.requires_grad_(True)
-    else:
-        for param in model.parameters():
-            param.requires_grad_(True)
-
-
-    trainable_params = sum(
-        p.numel() for p in model.parameters() if p.requires_grad
-    )
-    total_params = sum(p.numel() for p in model.parameters())
-    logger.info(f"Setting up gradients:\n"
-                f"- Trainable parameters: {trainable_params:,} / {total_params:,}"
-                )
-
-    logger.debug(
-        "Trainable parameters:\n"
-        + "\n".join(
-            [
-                f"{name}: {param.requires_grad}"
-                for name, param in model.named_parameters()
-                if param.requires_grad
-            ]
-        )
-    )
-    logger.debug(
-        "Non-trainable parameters:\n"
-        + "\n".join(
-            [
-                f"{name}: {param.requires_grad}"
-                for name, param in model.named_parameters()
-                if not param.requires_grad
-            ]
-        )
-    )

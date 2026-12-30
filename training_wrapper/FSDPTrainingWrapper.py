@@ -24,10 +24,10 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         # FSDP pads original parameters to 16-byte boundaries. Otherwise a
         # per-head vector can misalign every subsequent BF16 projection.
         self.use_orig_params = self.mode == "train" or self.compile_model
-        if self.mode == "train" and self.config.OptimizerConfig.optimizer == "Muon":
-            from distill.muon import hidden_matrix_shapes
+        if self.mode == "train":
+            from distill.optimizers import prepare_sharded_optimizer
 
-            self._matrix_shapes = hidden_matrix_shapes(self._model)
+            self._optimizer_metadata = prepare_sharded_optimizer(self._model, self.config.OptimizerConfig)
         self._compile_model()
         self._model = self._setup_fsdp(sharding_strategy, self.mode == "train" and activation_checkpointing)
 
@@ -46,12 +46,25 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         # Bind decoding to the sharded root so every forward runs FSDP hooks.
         return type(self.module).generate(self.model, *args, **kwargs)
 
+    def clip_grad_norm(self, max_norm):
+        # Clipping an infinite norm can leave finite zeros on some shards.
+        self._grad_norm = super().clip_grad_norm(max_norm)
+        return self._grad_norm
+
+    def _invalid_gradients(self):
+        norm = getattr(self, "_grad_norm", None)
+        self._grad_norm = None
+        if norm is None:
+            grads = [p.grad for p in self.model.parameters() if p.grad is not None and p.grad.numel()]
+            norm = (torch.stack(torch._foreach_norm(grads, float("inf"))).amax()
+                    if grads else torch.zeros((), device=self.device))
+        # Decide before entering optimizer collectives, including on empty ranks.
+        invalid = (~torch.isfinite(norm)).to(device=self.device, dtype=torch.int32)
+        if torch_dist.is_initialized():
+            torch_dist.all_reduce(invalid, op=torch_dist.ReduceOp.MAX)
+        return bool(invalid.item())
+
     def no_sync(self):
-        # Mixer alignment backpropagates one layer at a time. FSDP cannot flush
-        # pending full gradients for layers absent from the next backward graph.
-        # Accumulate reduced shards instead, retaining no_sync for full forwards.
-        if self.config.DistillConfig.get("mixer_only"):
-            return super().no_sync()
         if isinstance(self._model, FSDP):
             if not getattr(self, "_logged_no_sync", False):
                 logger.info("[TRAINING_WRAPPER] Using FSDP no_sync for gradient accumulation.")
@@ -80,7 +93,7 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
             )
 
         # Wrap for good sharding. Probe common transformer layouts; HF GPT-2
-        # exposes its blocks at .transformer.h, our LayeredMambaLM at
+        # exposes its blocks at .transformer.h, our CausalLM at
         # .backbone.layers, Llama-style models at .model.layers.
         if hasattr(self._model, "backbone") and hasattr(self._model.backbone, "layers"):
             layers = self._model.backbone.layers
@@ -145,7 +158,9 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         return self._model
 
     def _restore_optimizer(self, path):
-        state = torch.load(path, map_location="cpu", weights_only=True) if is_master else None
+        from utils.weights_utils import load_optimizer_state
+
+        state = load_optimizer_state(path) if is_master else None
         self.optimizer.load_state_dict(FSDP.scatter_full_optim_state_dict(state, self._model))
         # Older flat-parameter checkpoints share one Adam step tensor per
         # block. Each original parameter now increments its own counter.
@@ -156,23 +171,10 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
     def _full_optimizer_state(self):
         if not self.optimizer:
             return None
-        if not hasattr(self, "_matrix_shapes"):
-            return FSDP.optim_state_dict(self._model, self.optimizer)
-
-        # FSDP gathers one tensor per state key across an entire flat block.
-        # Give both groups the same layout only during this collective. Never
-        # materialize a second momentum matrix in the live optimizer.
-        local = self.optimizer.state_dict()
-        for key, values in local["state"].items():
-            if "momentum_buffer" in values:
-                buf = values["momentum_buffer"]
-                local["state"][key] = {"exp_avg": buf, "exp_avg_sq": buf.new_zeros(()).expand_as(buf)}
-        full = FSDP.optim_state_dict(self._model, self.optimizer, optim_state_dict=local)
-        if full:
-            for name in full["param_groups"][0]["params"]:
-                if name in full["state"]:
-                    full["state"][name] = {"momentum_buffer": full["state"][name]["exp_avg"]}
-        return full
+        gather = partial(FSDP.optim_state_dict, self._model, self.optimizer)
+        if hasattr(self.optimizer, "gather_sharded_state"):
+            return self.optimizer.gather_sharded_state(gather)
+        return gather()
 
     def _checkpoint_state(self):
         full_state_config = fsdp_module.FullStateDictConfig(offload_to_cpu=torch.cuda.is_available(), rank0_only=True)

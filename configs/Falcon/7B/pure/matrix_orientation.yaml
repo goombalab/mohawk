@@ -1,6 +1,0 @@
-LOAD:
-- ./configs/Falcon/7B/bases/_matrix_orientation.yaml
-- ./configs/Falcon/7B/bases/falcon.yaml
-
-DistillConfig:
-  name: pure_vanilla_3B

@@ -7,7 +7,7 @@ from transformers import AutoTokenizer
 
 from dataloaders import Batches, PackingDataLoader, Repeat, RoundRobinLoader, TokenizedDataLoader, pad, setup_dataloader
 from dataloaders.collators import setup_collate_fn
-from distill.distill_steps.knowledge_distillation import assistant_targets
+from distill.targets import assistant_targets
 from utils.config import Config, load_config
 
 
@@ -248,7 +248,7 @@ def test_packer_preserves_replies_despite_short_limits(instruction_stream, chat_
 
 
 def packed_replies(packs, length):
-    from distill.distill_steps.knowledge_distillation import append_boundary_target
+    from distill.targets import append_boundary_target
 
     replies, consumed = [], 0
     for pack in packs:
@@ -278,7 +278,7 @@ def test_packed_reply_targets_survive_boundaries(chat_tokenizer, continuous, len
 
 @pytest.mark.parametrize("length", [4, 5, 7])
 def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
-    from distill.utils import configure_schedule
+    from distill.schedule import configure_schedule
 
     rows = [{"instruction": "one", "output": "one two three"}] * 10
     stream = TokenizedDataLoader(rows, chat_tokenizer, "instruction", assistant_only_loss=True, continuous=True)
@@ -320,3 +320,20 @@ def test_exact_unpacked_token_budget_uses_isolated_packs(instruction_stream, pad
     assert sum(int(batch["attention_mask"].sum()) for batch in batches) == 24
     assert batches[0]["position_ids"][0, 6] == 0
     assert batches[1]["position_ids"][0, 4] == 0
+
+
+def test_dpo_preserves_shared_history_and_scores_only_final_reply(chat_tokenizer):
+    history = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"},
+               {"role": "user", "content": "three"}]
+    pair = {key: history + [{"role": "assistant", "content": text}]
+            for key, text in (("chosen", "one"), ("rejected", "three"))}
+    collate = setup_collate_fn("preference", chat_tokenizer)
+    batch = collate([pair])
+    expected = chat_tokenizer.apply_chat_template(history, tokenize=True, add_generation_prompt=True)
+    assert batch["input_ids"].tolist() == [expected]
+    for key in ("chosen", "rejected"):
+        ids = chat_tokenizer.encode(pair[key][-1]["content"], add_special_tokens=False)
+        assert batch[key + "_ids"].tolist() == [ids]
+    pair["rejected"][0] = {"role": "user", "content": "other"}
+    with pytest.raises(ValueError, match="same history"):
+        collate([pair])

@@ -12,8 +12,5 @@ LoadConfig:
     - path: microsoft/phi-1_5
       strict: false
       black_list: []
-      white_list: ['.4.', '.10.', '.16.', '.22.'] # Blocks 4, 10, 16, 22
+      white_list: ['.4.', '.11.', '.16.', '.22.'] # Blocks 4, 11, 16, 22
       rename: {'model.': 'backbone.', 'self_attn.': 'mixer.self_attn.', 'module.': ''}
-  optimizer:
-    - path: null
-      strict: false

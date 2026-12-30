@@ -6,20 +6,43 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
+from torch.nn.utils.rnn import pad_sequence
 
-from utils.build_model import get_tokenizer
-from .checkpointing import Stream, with_masks
+from utils.tokenizer import get_tokenizer
+from .checkpointing import Stream
+
+
+def with_masks(sample):
+    """Record real tokens before padding, even when the tokenizer pads with EOS."""
+    row = dict(sample) if isinstance(sample, dict) else {"input_ids": sample}
+    for key in list(row):
+        if key.endswith("_ids") and key != "position_ids":
+            mask = "attention_mask" if key == "input_ids" else key.replace("_ids", "_mask")
+            if mask not in row:
+                row[mask] = torch.ones_like(row[key], dtype=torch.bool)
+    return row
+
+
+def collate_rows(samples, pad_id=0, max_length=None):
+    """Collate independent examples, keeping scalar boundary labels scalar."""
+    if isinstance(samples[0], dict) and "next_assistant_token" in samples[0]:
+        return torch.utils.data.default_collate(samples)
+
+    def padded(rows, value):
+        sequences = [seq[:max_length] for row in rows for seq in torch.atleast_2d(row)]
+        if value is None:
+            # Fixed-width synthetic data may have no padding token.
+            return torch.stack(sequences)
+        return pad_sequence(sequences, batch_first=True, padding_value=value)
+
+    rows = [with_masks(sample) for sample in samples]
+    return {key: padded((row[key] for row in rows),
+                        pad_id if key.endswith("_ids") and key != "position_ids" else 0)
+            for key in rows[0]}
 
 
 def _first(row, *keys):
     return next((row[key] for key in keys if key in row), None)
-
-
-def _response(value):
-    if not isinstance(value, list):
-        return value
-    return next((turn["content"] for turn in value if turn.get("role") == "assistant"),
-                value[-1].get("content") if value else None)
 
 
 def _conversation(row, add_generation_prompt):
@@ -41,15 +64,33 @@ def _instruction(row):
     return row.get("instruction", "") + context, response
 
 
-def _preference(row):
+def _preference(row, tokenizer, template):
     prompt = _first(row, "prompt", "input", "query", "context", "instruction")
-    if prompt is None and isinstance(row.get("chosen"), list):
-        prompt = "\n".join(turn["content"] for turn in row["chosen"] if turn.get("role") != "assistant")
-    chosen = _response(_first(row, "chosen", "preferred", "response", "output"))
-    rejected = _response(_first(row, "rejected", "dispreferred"))
-    if prompt is None or chosen is None or rejected is None:
+    replies = [_first(row, "chosen", "preferred", "response", "output"),
+               _first(row, "rejected", "dispreferred")]
+    history = prompt if isinstance(prompt, list) else None
+    for index, turns in enumerate(replies):
+        if not isinstance(turns, list):
+            continue
+        if not turns or turns[-1].get("role") != "assistant":
+            raise ValueError("Preference conversations must end in an assistant reply")
+        if len(turns) > 1:
+            if history is not None and turns[:-1] != history:
+                raise ValueError("Preference conversations must have the same history")
+            history = turns[:-1]
+        replies[index] = turns[-1]["content"]
+    if history:
+        if len(history) == 1 and history[0]["role"] == "user" and not isinstance(prompt, list):
+            prompt = prompt or history[0]["content"]
+        else:
+            prompt = tokenizer.apply_chat_template(history, tokenize=False, chat_template=template,
+                                                   add_generation_prompt=True)
+            bos = getattr(tokenizer, "bos_token", None)
+            if bos and prompt.startswith(bos):
+                prompt = prompt[len(bos):]
+    if not prompt or not all(replies):
         raise ValueError("Preference data requires a prompt, chosen response and rejected response")
-    return prompt, chosen, rejected
+    return prompt, *replies
 
 
 def _assistant_batch(tokenizer, conversations, template, add_generation_prompt, options):
@@ -143,7 +184,7 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
     if kind == "preference" or (kind == "instruction" and return_dict):
         if kind == "preference":
             fields = ("input_ids", "chosen_ids", "rejected_ids")
-            rows = [_preference(row) for row in batch]
+            rows = [_preference(row, tokenizer, chat_template) for row in batch]
         else:
             fields = ("input_ids", "response_ids")
             rows = [_instruction(row) for row in batch]

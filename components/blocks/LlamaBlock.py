@@ -39,24 +39,20 @@ class Block(nn.Module):
             **factory_kwargs
         )
 
-        # Other components
-        norm_epsilon = self.config.input.norm_epsilon
-        self.input_layernorm = self.norm_cls(hidden_size=self.d_model, eps=norm_epsilon)
-        self.post_attention_layernorm = self.norm_cls(hidden_size=self.d_model, eps=norm_epsilon)
-        self.mlp = self.mlp_cls(
-            self.config_cls(
-                hidden_size=self.d_model,
-                intermediate_size=config.input.mlp_intermediate_size,
-                hidden_act=config.input.mlp_act_fn,
-            )
+        self.input_layernorm, self.post_attention_layernorm, self.mlp = self.decoder_modules(
+            d_model, config.input, factory_kwargs
         )
-        self.input_layernorm = apply_module_factory_kwargs(
-            self.input_layernorm, factory_kwargs
+
+    @classmethod
+    def decoder_modules(cls, width, options, factory_kwargs):
+        eps = options.get("norm_epsilon", 1e-5)
+        modules = (
+            cls.norm_cls(hidden_size=width, eps=eps),
+            cls.norm_cls(hidden_size=width, eps=eps),
+            cls.mlp_cls(cls.config_cls(hidden_size=width, intermediate_size=options.mlp_intermediate_size,
+                                      hidden_act=options.mlp_act_fn)),
         )
-        self.post_attention_layernorm = apply_module_factory_kwargs(
-            self.post_attention_layernorm, factory_kwargs
-        )
-        self.mlp = apply_module_factory_kwargs(self.mlp, factory_kwargs)
+        return tuple(apply_module_factory_kwargs(module, factory_kwargs) for module in modules)
 
     def forward(
         self,
@@ -86,13 +82,13 @@ class Block(nn.Module):
             position_ids=position_ids,
             position_embeddings=position_embeddings,
             packing=kwargs.get("packing"),
+            return_transfer_factors=kwargs.get("return_transfer_factors", False),
             return_mixer_matrix=return_mixer_matrix,
             inference_params=inference_params,
         )
 
-        mixer_outputs["hidden_states"] = mixer_outputs["hidden_states"].to(
-            residual.dtype
-        )
+        if "hidden_states" in mixer_outputs:
+            mixer_outputs["hidden_states"] = mixer_outputs["hidden_states"].to(residual.dtype)
 
         if not run_mlp_component:
             return mixer_outputs

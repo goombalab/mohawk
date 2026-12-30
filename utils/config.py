@@ -104,17 +104,6 @@ class Config(Mapping):
         # HF checkpoint metadata is literal JSON, not a YAML overlay.
         return cls.from_dict(_read_config(path))
 
-    def iterate_items(self, root=""):
-        """
-        Iterate over the items of the config
-        """
-        for key, value in self.__dict__.items():
-            path = f"{root}.{key}" if root else key
-            if isinstance(value, Config):
-                yield from value.iterate_items(root=path)
-            else:
-                yield (path, value)
-
 
 def setup_config(cfg):
     if isinstance(cfg, Mapping):

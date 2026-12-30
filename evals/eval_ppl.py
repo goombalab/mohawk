@@ -1,15 +1,9 @@
 import gc
 import argparse
 import json
-import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 
 def build_arg_parser():
@@ -58,22 +52,27 @@ def build_arg_parser():
     return parser
 
 
-if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-    build_arg_parser().print_help()
-    raise SystemExit(0)
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
+
+    prepare_cli(build_arg_parser)
 
 
 import torch
 import torch.distributed as dist
 
 from dataloaders import setup_dataloader
-from distill.distill_steps.knowledge_distillation import assistant_targets, append_boundary_target
-from components.cores.attention import teacher_options
-from evals.eval_api import EvalAPI
+from distill.targets import assistant_targets, append_boundary_target
+from components.teacher import teacher_forward
+from evals.eval_api import EvalAPI, evaluation_batches
 from utils.distributed import barrier, get_device, world_size
 from utils.logging import logger
 from utils.config import Config
-from utils.build_model import build_n_load_model, import_model_registration_modules, model_backend, resolve_mohawk_checkpoint
+from utils.build_model import build_n_load_model, import_model_registration_modules
+from utils.checkpoints import model_backend, resolve_mohawk_checkpoint
 
 class evaluator(EvalAPI):
     def __init__(self, cfg, DataConfig, n_batches, eval_type = "all_tokens", *args, **kwargs):
@@ -81,10 +80,10 @@ class evaluator(EvalAPI):
 
         self.cfg = cfg
         self.n_batches = n_batches
+        self.setup_validation(setup_dataloader, DataConfig)
         self.eval_type = eval_type
-        self.dataloader = setup_dataloader(data_cfg=DataConfig, split="val")
-        self.eos_token_id = self.dataloader.tokenizer.eos_token_id
-        self.pad_token_id = self.dataloader.tokenizer.pad_token_id
+        self.eos_token_id = getattr(self.dataloader.tokenizer, "eos_token_id", None)
+        self.pad_token_id = getattr(self.dataloader.tokenizer, "pad_token_id", None)
 
     def is_better(self, current_best, new):
         return new["eval_score"] < current_best["eval_score"]
@@ -101,9 +100,7 @@ class evaluator(EvalAPI):
 
         logger.info(f"[EVAL] Evaluating perplexity for {self.n_batches} batches")
         logger.info(f"[EVAL] Using:\n {self.dataloader}")
-        for idx, batch in enumerate(self.dataloader):
-            if idx >= self.n_batches:
-                break
+        for batch, active in evaluation_batches(self.validation_loader(), self.n_batches, device):
             batch = {k: v.to(device) for k, v in batch.items() if isinstance(v, torch.Tensor)}
             input_ids = batch["input_ids"]
             position_ids = batch["position_ids"] if "position_ids" in batch else None
@@ -111,6 +108,9 @@ class evaluator(EvalAPI):
             # Forward pass with model
             model_outputs = wrapper_model(input_ids=input_ids, position_ids=position_ids)
 
+            if not active:
+                del model_outputs
+                continue
             labels = input_ids[:, 1:]
             if "assistant_masks" in batch:
                 valid = assistant_targets(batch)
@@ -119,7 +119,7 @@ class evaluator(EvalAPI):
             elif "attention_mask" in batch:
                 valid = batch["attention_mask"][:, 1:].bool()
             else:
-                valid = labels.ne(self.pad_token_id)
+                valid = labels.ne(self.pad_token_id) if self.pad_token_id is not None else torch.ones_like(labels, dtype=torch.bool)
             if position_ids is not None and "assistant_masks" not in batch:
                 valid = valid & (position_ids[:, 1:] != 0)
             if self.eval_type == "last_token":
@@ -143,7 +143,7 @@ class evaluator(EvalAPI):
 
         barrier()
         # Convert to tensors
-        total_loss = torch.tensor(total_loss).to(device)
+        total_loss = torch.tensor(total_loss, device=device, dtype=torch.float32)
         total_correct = torch.tensor(total_correct).to(device)
         num_tokens_seen = torch.tensor(num_tokens_seen).to(device)
 
@@ -180,7 +180,7 @@ class HfEvalWrapper:
         self.model = model
 
     def __call__(self, input_ids, position_ids=None, **kwargs):
-        return self.model(input_ids=input_ids, use_cache=False, **teacher_options(self.model, position_ids))
+        return teacher_forward(self.model, input_ids, position_ids, use_cache=False)
 
 
 def _first_parameter_dtype(model):
@@ -207,7 +207,7 @@ def _build_json_text_data_config(data_dir, tokenizer, max_seq_len, batch_size, l
 
 
 def run_hf_ppl_smoke(args):
-    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    device = get_device(args.device)
     model = build_n_load_model(args.model, device=device, local_files_only=args.local_files_only,
                                attn_implementation=None).model
     wrapper = HfEvalWrapper(model)
@@ -219,7 +219,7 @@ def run_hf_ppl_smoke(args):
 def run_mohawk_ppl_smoke(args):
     from utils.init_model import load_inference_wrapper
 
-    wrapper = load_inference_wrapper(args.model, args.device or get_device())
+    wrapper = load_inference_wrapper(args.model, get_device(args.device))
     return _run_ppl(args, wrapper, wrapper.config)
 
 

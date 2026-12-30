@@ -25,8 +25,8 @@ try:
 except ImportError:
     mamba_chunk_scan_combined = None
 
-from components._factory import compiled_pointwise
-from .attention import sequence_packing
+from utils.compilation import compiled_pointwise
+from components.packing import sequence_packing
 from .discrete_mamba2_ref import materialize_mixer
 from .discrete_mamba2_ref import ssd_minimal_discrete as ref_ssd_minimal_discrete
 from .discrete_mamba2_ref import step as ref_step
@@ -44,11 +44,7 @@ except ImportError:
 from einops import repeat
 from functools import partial
 
-from components._repo_path import ensure_repo_root_on_path
-
-ensure_repo_root_on_path()
-
-from utils.init_weights import _init_weights
+from components.initialization import init_weights
 
 
 def _skip_gate(y, x, skip, z, bias):
@@ -161,6 +157,7 @@ class Mixer(nn.Module):
         device='cpu',
         dtype=torch.float32,
         initializer: dict = None,
+        n_layer=1,
         **kwargs, # Absorb kwarg for general module
     ):
         """
@@ -241,23 +238,20 @@ class Mixer(nn.Module):
         # Initializations
         self.apply(
             partial(
-                _init_weights,
-                n_layer=24,
+                init_weights,
+                n_layer=n_layer,
             )
         )
         self.init_z()
         self.init_conv1d()
         self.init_out_proj()
 
-    @property
-    def d_output(self):
-        return self.d_model
-
     def forward(self, 
                 u: torch.Tensor,
                 position_ids: torch.Tensor = None,
                 return_mixer_matrix=False, 
-                inference_params=None, 
+                inference_params=None,
+                return_transfer_factors=False,
                 **kwargs):
         """
         u: (B, L, D)
@@ -281,19 +275,17 @@ class Mixer(nn.Module):
                 out, _ = self.step(u, state, position_ids=position_ids, position_embeddings=kwargs.get("position_embeddings"))
                 out = out.unsqueeze(1) if len(u.shape) == 2 else out
                 return {"hidden_states": out}
-            else:
-                # Prefill (Below is a hacky way to initialize state)
-                chunk_size = self.chunk_size if state is None else seqlen
-                use_ref_impl = True
 
         use_fla = (
-            self.training and u.is_cuda and not use_ref_impl
+            state is None and self.training and u.is_cuda and not use_ref_impl
             and _HAS_FLA and self.n_v_heads == self.n_qk_heads
             # FLA's 16-bit value gradient requires even key and value widths.
             and self.d_state % 2 == 0 and self.headdim % 2 == 0
         )
-        # FLA accepts partial chunks and uses the original document offsets.
-        padded_len = seqlen if use_fla else (1 + (seqlen - 1) // chunk_size) * chunk_size
+        # Padding a cached scan would advance its final state past the prompt.
+        padded_len = seqlen
+        if not use_fla and state is None and not return_transfer_factors:
+            padded_len += -seqlen % chunk_size
         if padded_len > seqlen:
             u = F.pad(u, (0, 0, 0, padded_len - seqlen))
 
@@ -320,7 +312,7 @@ class Mixer(nn.Module):
                 use_fla and self.d_inner % 8 == 0 and state_width % 8 == 0,
             )
         else:
-            xBC, z, A_log = self.in_proj(u).split((channels, self.d_inner, self.n_v_heads), dim=-1)
+            xBC, z, A_log = self._project(u)
             if state is not None:
                 # If we just take xBC[:, :, -self.d_conv :], it will error if seqlen < self.d_conv
                 # Instead F.pad will pad with zeros if seqlen < self.d_conv, and truncate otherwise.
@@ -332,37 +324,43 @@ class Mixer(nn.Module):
             # Convolutional layer
             parts = (self.convolutional_forward(xBC, padded_len, seq_idx),)
 
-        x, B, C = parts if len(parts) == 3 else parts[0].split((self.d_inner, state_width, state_width), -1)
-
-        x = rearrange(x, "b l (h n) -> b l h n", h=self.n_v_heads, n=self.headdim)
-        B = rearrange(B, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
-        C = rearrange(C, "b l (h n) -> b l h n", h=self.n_qk_heads, n=self.d_state)
+        x, B, C = self._heads(*parts)
 
         if self.rotary_emb is not None:
             x, B = self._rotate(x, B, position_ids, kwargs.get("position_embeddings"))
 
+        if return_transfer_factors:
+            # FSDP can reshard the parameter as soon as forward returns.
+            # Clone only the small skip vector, preserving its gradient edge.
+            return {"transfer_factors": dict(A_log=A_log[:, :seqlen], B=B[:, :seqlen],
+                                             C=C[:, :seqlen], D=self.D.clone())}
+
         use_reference = use_ref_impl or not u.is_cuda or (not use_fla and mamba_chunk_scan_combined is None)
-        if (use_reference or return_mixer_matrix) and self.n_v_heads != self.n_qk_heads:
+        if return_mixer_matrix:
+            outputs["transfer_matrix"] = materialize_mixer(
+                A_log[:, :seqlen], B[:, :seqlen], C[:, :seqlen], self.D, seq_idx=packing.seq_idx
+            )
+
+        if use_reference and self.n_v_heads != self.n_qk_heads:
             groups = self.n_v_heads // self.n_qk_heads
             B = B.repeat_interleave(groups, dim=2)
             C = C.repeat_interleave(groups, dim=2)
 
-        if return_mixer_matrix:
-            outputs["transfer_matrix"] = materialize_mixer(
-                A_log[:, :seqlen], B[:, :seqlen], C[:, :seqlen], self.D
-            )
-
-            if seq_idx is not None:
-                ids = seq_idx[:, :seqlen]
-                outputs["transfer_matrix"].masked_fill_(ids[:, None, :, None] != ids[:, None, None, :], 0)
-
         if use_fla:
-            cu = packing.cu_seqlens
-            if cu is not None and packing.seq_idx.size(0) != batch:
-                # One shared position row was broadcast over the batch.
-                offsets = torch.arange(batch, device=u.device, dtype=cu.dtype) * seqlen
-                cu = F.pad((offsets[:, None] + cu[:-1]).flatten(), (0, 1), value=batch * seqlen)
+            cu = packing.offsets(batch, seqlen)
             result = _fla_scan(x, A_log, B, C, cu)
+        elif use_reference and state is not None:
+            # Carry the exact last state across bounded chunks, including a short tail.
+            outputs_by_chunk = []
+            final = None
+            for start in range(0, seqlen, chunk_size):
+                span = slice(start, start + chunk_size)
+                y, final = ref_ssd_minimal_discrete(
+                    X=x[:, span], A_log=-F.softplus(A_log[:, span]).to(B.dtype),
+                    B=B[:, span], C=C[:, span], block_len=x[:, span].size(1), initial_states=final,
+                )
+                outputs_by_chunk.append(y)
+            result = torch.cat(outputs_by_chunk, dim=1), final
         elif use_reference:
             result = ref_ssd_minimal_discrete(
                 X=x, A_log=-F.softplus(A_log).to(B.dtype), B=B, C=C,
@@ -389,24 +387,7 @@ class Mixer(nn.Module):
         else:
             y = result[0] if isinstance(result, tuple) else result
 
-        ignored = getattr(self, "ignore_heads", ())
-        if isinstance(self.norm, nn.Identity) and not len(ignored):
-            gate = _skip_gate
-            if self.training and y.is_cuda and not torch.compiler.is_compiling():
-                gate = compiled_pointwise(_skip_gate)
-            y = gate(y, x, self.D, z, self.z_bias)
-        else:
-            y = y + self.D[:, None] * x
-            if len(ignored):
-                y[:, :, ignored, :] = 0.0
-            y = y.flatten(-2)
-            if self.norm_cls in ["rms", "rmsnorm"]:
-                y = self.norm(y, z)
-            else:
-                y = self.norm(y) * F.silu(z + self.z_bias)
-
-        # Out proj
-        out = self.out_proj(y)
+        out = self._output(y, x, z)
         outputs["hidden_states"] = out[:, :seqlen, :]
 
         return outputs
@@ -418,39 +399,14 @@ class Mixer(nn.Module):
         Returns: same shape as u
         """
 
-        # Project input
-        xBCzA_log = self.in_proj(u)
-        xBC, z, A_log = torch.split(
-            xBCzA_log,
-            [
-                self.d_inner + 2 * self.n_qk_heads * self.d_state,
-                self.d_inner,
-                self.n_v_heads,
-            ],
-            dim=-1,
-        )
-
+        xBC, z, A_log = self._project(u)
         xBC, conv_state = self.convolutional_step(xBC, state["conv"])
-        state["conv"].copy_(conv_state) # update state in place
-
-        x, B, C = torch.split(
-            xBC,
-            [
-                self.d_inner,
-                self.n_qk_heads * self.d_state,
-                self.n_qk_heads * self.d_state,
-            ],
-            dim=-1,
-        )
-
-        x = rearrange(x, "b (h s) -> b h s", h=self.n_v_heads)
-        B = rearrange(B, "b (h s) -> b h s", h=self.n_qk_heads)
-        C = rearrange(C, "b (h s) -> b h s", h=self.n_qk_heads)
+        state["conv"].copy_(conv_state)
+        x, B, C = self._heads(xBC)
         if self.rotary_emb is not None:
             x, B = self._rotate(x[:, None], B[:, None], kwargs.get("position_ids"), kwargs.get("position_embeddings"))
             x, B = x[:, 0], B[:, 0]
 
-        state["ssm"] = state["ssm"].to(x.dtype)
         if self.use_ref_impl or not x.is_cuda or selective_state_update is None:
             y, ssm_state = ref_step(
                 x=x,
@@ -475,21 +431,46 @@ class Mixer(nn.Module):
                 D=zeros,
             )
 
-        y = y + self.D[:, None] * x
-        y = rearrange(y, "b h p -> b (h p)")
+        return self._output(y, x, z), state
 
-        # Norm and gate
-        y = (
-            self.norm(y, z)
-            if self.norm_cls in ["rms", "rmsnorm"]
-            else self.norm(y) * F.silu(z + self.z_bias)
-        )
-        out = self.out_proj(y)
+    def _project(self, u):
+        return self.in_proj(u).split((self.conv1d.in_channels, self.d_inner, self.n_v_heads), dim=-1)
 
-        return out, state
+    @property
+    def _xbc_sizes(self):
+        state = self.n_qk_heads * self.d_state
+        return self.d_inner, state, state
+
+    def _heads(self, *parts):
+        # Fused convolutions can already return separate X, B and C tensors.
+        x, B, C = parts if len(parts) == 3 else parts[0].split(self._xbc_sizes, -1)
+        return (x.unflatten(-1, (self.n_v_heads, self.headdim)),
+                B.unflatten(-1, (self.n_qk_heads, self.d_state)),
+                C.unflatten(-1, (self.n_qk_heads, self.d_state)))
+
+    def _output(self, y, x, z):
+        ignored = getattr(self, "ignore_heads", ())
+        if isinstance(self.norm, nn.Identity) and not len(ignored):
+            gate = _skip_gate
+            if self.training and y.is_cuda and not torch.compiler.is_compiling():
+                gate = compiled_pointwise(_skip_gate)
+            y = gate(y, x, self.D, z, self.z_bias)
+        else:
+            y = y + self.D[:, None] * x
+            if len(ignored):
+                y[..., ignored, :] = 0.0
+            y = y.flatten(-2)
+            if self.norm_cls in ["rms", "rmsnorm"]:
+                y = self.norm(y, z)
+            else:
+                y = self.norm(y) * F.silu(z + self.z_bias)
+
+        return self.out_proj(y)
 
     def allocate_inference_cache(self, batch_size, max_seqlen, dtype=None, **kwargs):
         device = self.in_proj.weight.device
+        if dtype is None and torch.is_autocast_enabled(device.type):
+            dtype = torch.get_autocast_dtype(device.type)
         # conv_state:
         conv_dtype = self.conv1d.weight.dtype if dtype is None else dtype
         conv_state = torch.zeros(
@@ -524,7 +505,7 @@ class Mixer(nn.Module):
             inference_params.key_value_memory_dict[
                 self.layer_idx
             ] = self.allocate_inference_cache(
-                batch_size, inference_params.max_seqlen, dtype=torch.float32
+                batch_size, inference_params.max_seqlen
             )
         # Get states
         states = inference_params.key_value_memory_dict[self.layer_idx]
@@ -594,72 +575,45 @@ class Mixer(nn.Module):
     ############################ PARAMETER INITIALIZATION ############################
     ##################################################################################
 
+    @torch.no_grad()
     def init_z(self):
-        init_name = self.weight_init_cfg.get("z", None)
-
-        if init_name == "default":
-            self.z_bias = 0 # make sure z_bias always exists
+        mode = self.weight_init_cfg["z"]
+        self.z_bias = 0
+        if mode == "default":
             return
-        elif init_name == "identity":
-            weight = torch.zeros((self.d_inner, self.d_model), **self.factory_kwargs)
-            bias = torch.ones(self.d_inner, **self.factory_kwargs) * 1.278464542761
-        elif init_name == "zeros":
-            weight = torch.zeros((self.d_inner, self.d_model), **self.factory_kwargs)
-            bias = None
-        else:
-            raise NotImplementedError(f"Unknown z_init: {init_name}) ")
+        if mode not in ("identity", "zeros"):
+            raise ValueError(f"Unknown gate initialization: {mode}")
+        start = sum(self._xbc_sizes)
+        self.in_proj.weight[start:start + self.d_inner].zero_()
+        if mode == "identity":
+            self.z_bias = nn.Parameter(torch.full((self.d_inner,), 1.278464542761, **self.factory_kwargs))
 
-        # start after xBC to get to z:
-        start = self.d_inner + self.n_qk_heads * self.d_state * 2
-        end = start + self.d_inner
+    def input_projection_views(self, parameter):
+        """Return X, B and C views, leaving gate and decay rows untouched."""
+        return parameter[:sum(self._xbc_sizes)].split(self._xbc_sizes)
 
-        # Set z_bias
-        self.z_bias = nn.Parameter(bias)
-        self.in_proj.weight.data[start:end] = weight
-
+    @torch.no_grad()
     def init_out_proj(self):
+        mode = self.weight_init_cfg["out"]
+        # The shared initializer already applies depth-scaled Kaiming.
+        if mode == "zeros":
+            self.out_proj.weight.zero_()
+        elif mode not in ("default", "kaiming"):
+            raise ValueError(f"Unknown output initialization: {mode}")
 
-        init_name = self.weight_init_cfg.get("out", None)
-
-        if init_name == "default":
-            return
-        elif init_name == "zeros":
-            zeros = torch.zeros((self.d_inner, self.d_model), **self.factory_kwargs)
-            self.out_proj.weight = nn.Parameter(zeros)
-            self.out_proj.bias = None
-        elif init_name == "kaiming":
-            import math
-
-            p = self.out_proj.weight
-            nn.init.kaiming_uniform_(p, a=math.sqrt(5))
-            with torch.no_grad():
-                n_residuals_per_layer = 1
-                n_layer = 24
-                p /= math.sqrt(n_residuals_per_layer * n_layer)
-        else:
-            raise NotImplementedError(f"Unknown init_out_proj: {init_name}) ")
-
+    @torch.no_grad()
     def init_conv1d(self):
-        init_name = self.weight_init_cfg.get("convolution", None)
-        device = self.factory_kwargs["device"]
-
-        if init_name == "default":
+        mode = self.weight_init_cfg["convolution"]
+        if mode == "default":
             return
-        elif init_name == "ones":
-            weight = torch.ones(self.conv1d.weight.shape, **self.factory_kwargs)
-        elif init_name == "identity":
-            weight = torch.zeros(self.conv1d.weight.shape, **self.factory_kwargs)
-            weight.data.index_fill_(-1, torch.tensor([-1], device=device), 1.0)
+        if mode == "ones":
+            self.conv1d.weight.fill_(1)
+        elif mode == "identity":
+            self.conv1d.weight.zero_()[..., -1].fill_(1)
         else:
-            raise ValueError(f"Unknown convolution initialization: {init_name}")
-
-        if self.conv1d.bias is None:
-            bias = None
-        else:
-            bias = torch.zeros(self.conv1d.bias.shape, **self.factory_kwargs)
-
-        self.conv1d.weight = nn.Parameter(weight)
-        self.conv1d.bias = nn.Parameter(bias)
+            raise ValueError(f"Unknown convolution initialization: {mode}")
+        if self.conv1d.bias is not None:
+            self.conv1d.bias.zero_()
 
 
 class RotaryMixer(Mixer):

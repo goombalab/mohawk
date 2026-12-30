@@ -9,7 +9,8 @@ import torch
 from torch import nn
 
 from distill.muon import _schedule, hidden_matrix_shapes
-from distill.utils import setup_optimizer, setup_scheduler
+from distill.optimizers import setup_optimizer
+from distill.schedule import setup_scheduler
 from utils.config import Config
 
 
@@ -78,7 +79,6 @@ def _distributed_resume(path):
         def build():
             opt = setup_optimizer(wrapped, cfg, shapes)
             wrapper = FSDPTrainingWrapper(model=wrapped, optimizer=opt)
-            wrapper._matrix_shapes = shapes
             return wrapper
 
         wrapper = build()

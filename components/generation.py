@@ -12,6 +12,12 @@ from transformers.generation import (
 )
 
 
+def random_prompt(model, batch_size, length, device):
+    config = model.config
+    vocab = config.vocab_size if hasattr(config, "vocab_size") else config.input.vocab_size
+    return torch.randint(vocab, (batch_size, length), device=device)
+
+
 @dataclass
 class InferenceParams:
     """Inference parameters that are passed to the main model in order
@@ -65,7 +71,8 @@ def _select_token(scores, do_sample):
 
 def supports_cuda_graphs(model):
     return hasattr(model, "allocate_inference_cache") and not any(
-        hasattr(layer, "self_attn") for layer in model.modules()
+        hasattr(layer, "self_attn") or not getattr(layer, "supports_graph_decode", True)
+        for layer in model.modules()
     )
 
 

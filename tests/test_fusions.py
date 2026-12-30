@@ -76,7 +76,7 @@ def test_projected_conv_backward_matches_native():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA BF16")
 def test_teacher_norm_preserves_native_bf16_rounding():
-    from components.blocks.DoubleMixerBlock import _teacher_norm
+    from components.normalization import residual_rmsnorm
     from transformers.models.llama.modeling_llama import LlamaRMSNorm
 
     norm = LlamaRMSNorm(2048, eps=1e-5).cuda().bfloat16()
@@ -84,7 +84,7 @@ def test_teacher_norm_preserves_native_bf16_rounding():
     with torch.no_grad():
         norm.weight.normal_()
         for residual in (None, torch.randn_like(x)):
-            result, skip = _teacher_norm(norm, x, residual)
+            result, skip = residual_rmsnorm(norm, x, residual)
             expected = x if residual is None else residual + x
             torch.testing.assert_close(skip, expected, atol=0, rtol=0)
             torch.testing.assert_close(result, norm(expected), atol=0, rtol=0)
@@ -94,7 +94,7 @@ def test_teacher_norm_preserves_native_bf16_rounding():
 def test_teacher_rotary_fusion_is_local_and_preserves_logits():
     from transformers import LlamaConfig, LlamaForCausalLM
     from transformers.models.llama import modeling_llama
-    from components.blocks.DoubleMixerBlock import fuse_teacher_layers
+    from components.teacher import fuse_teacher_layers
 
     cfg = LlamaConfig(hidden_size=256, intermediate_size=512, num_hidden_layers=1,
                       num_attention_heads=4, num_key_value_heads=2, vocab_size=64)
@@ -112,7 +112,7 @@ def test_teacher_rotary_fusion_is_local_and_preserves_logits():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA fusion")
 def test_fused_branch_statistics_and_distance_gradients():
     from components.blocks.DoubleMixerBlock import Normalize
-    from distill.distill_steps.hidden_state_alignment import distance
+    from distill.losses import hidden_state_distance
 
     def random(width):
         return torch.randn(2, 128, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -128,7 +128,89 @@ def test_fused_branch_statistics_and_distance_gradients():
 
     student = random(2048)
     for target in (random(2048).detach(), student.detach()):
-        actual = distance(student, target)
+        actual = hidden_state_distance(student, target)
         expected = torch.linalg.vector_norm(student.float() - target.float(), dim=-1).mean()
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(torch.autograd.grad(actual, student), torch.autograd.grad(expected, student))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+                    reason="requires Hopper or newer")
+@pytest.mark.parametrize("packed,heads,queries,kv,width,mapping", [
+    (False, 4, 4, 2, 64, "repeat"),
+    (True, 4, 4, 4, 64, "repeat"),
+    (True, 32, 24, 8, 128, "append_group_mean"),
+])
+def test_matrix_orientation_matches_fp32(packed, heads, queries, kv, width, mapping):
+    from components.cores.discrete_mamba2_ref import materialize_mixer
+    from distill.losses import matrix_distance
+    from distill.targets import matrix_target
+    from kernels.matrix_orientation import matrix_loss, teacher_attention
+
+    torch.manual_seed(42)
+    batch, length, state = 2, 137, 64
+    docs = mask = cu = None
+    allowed = torch.ones(length, length, dtype=torch.bool, device="cuda").tril()
+    if packed:
+        positions = torch.arange(length, device="cuda")[None]
+        from components.packing import sequence_packing
+
+        packing = sequence_packing(positions % torch.tensor([[65], [41]], device="cuda"))
+        docs, cu = packing.seq_idx, packing.cu_seqlens
+        mask = (positions >= 65) & (positions < torch.tensor([[131], [0]], device="cuda"))
+        allowed = allowed & (docs[:, None, :, None] == docs[:, None, None, :])
+
+    q, k, v = [torch.randn(batch, h, length, width, device="cuda", dtype=torch.bfloat16)
+               for h in (queries, kv, kv)]
+    a, b, c, skip = factors = [
+        torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        for shape in ((batch, length, heads), (batch, length, heads, state),
+                      (batch, length, heads, state), (heads,))
+    ]
+    scale = width ** -0.5
+    output, teacher = teacher_attention(q, k, v, scale, docs)
+    from distill.targets import matrix_head_mapping
+    mode = matrix_head_mapping(queries, heads, kv, mapping)
+    loss = matrix_loss(a, b, c, skip, teacher, docs, mask,
+                       append_mean=mode == "append_group_mean", cu_seqlens=cu)
+    gradients = torch.autograd.grad(loss, factors)
+
+    keys, values = [x.float().repeat_interleave(queries // kv, 1) for x in (k, v)]
+    logits = q.float() @ keys.transpose(-1, -2) * scale
+    attn = logits.masked_fill(~allowed, -torch.inf).softmax(-1)
+    expected = (attn @ values).transpose(1, 2)
+    inputs = [x.detach().float().requires_grad_() for x in factors]
+    mixer = materialize_mixer(*inputs).masked_fill(~allowed, 0.)
+    reference = matrix_distance(mixer, matrix_target(attn, heads, kv, mapping), mask)
+    torch.testing.assert_close(loss, reference, atol=1e-6, rtol=0.005)
+    for actual, ref in zip((output, *gradients), (expected, *torch.autograd.grad(reference, inputs)), strict=True):
+        assert (actual.float() - ref).norm() <= 1e-6 + 0.03 * ref.norm()
+    if packed:
+        assert not gradients[0][:, 0].count_nonzero()
+        assert not gradients[0][:, 1:][docs[:, 1:] != docs[:, :-1]].count_nonzero()
+        for gradient in gradients[:3]:
+            assert not gradient[1].count_nonzero()
+            assert not gradient[0, :65].count_nonzero()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_cuda_cached_scan_includes_partial_tail(monkeypatch):
+    from components.cores import discrete_mamba2 as ssd
+    from components.generation import InferenceParams
+
+    if ssd.mamba_chunk_scan_combined is None:
+        pytest.skip("requires Mamba SSD")
+    # Compare FP32 scan and single-token recurrence without TF32 input rounding.
+    monkeypatch.setenv("TRITON_F32_DEFAULT", "ieee")
+    mixer = ssd.Mixer(128, d_state=32, n_qk_heads=2, n_v_heads=2, layer_idx=0, chunk_size=64,
+                      device="cuda", norm_cls="none", initializer=dict(
+                          z="default", out="default", convolution="identity")).eval()
+    x = torch.randn(2, 151, 128, device="cuda")
+    expected = mixer(x)["hidden_states"]
+    cache = InferenceParams(151, 2)
+    monkeypatch.setattr(ssd, "ref_ssd_minimal_discrete", lambda **kw: pytest.fail("reference prefill"))
+    prefix = mixer(x[:, :-1], inference_params=cache)["hidden_states"]
+    cache.seqlen_offset = 150
+    tail = mixer(x[:, -1:], inference_params=cache)["hidden_states"]
+    torch.testing.assert_close(torch.cat([prefix, tail], 1), expected, atol=1e-5, rtol=1e-4)

@@ -1,7 +1,43 @@
 import torch
+import torch.distributed as dist
+
+from utils.utils import preserve_rng
+
+
+def evaluation_batches(loader, limit, device):
+    """Keep FSDP forwards aligned. Empty ranks run a dummy forward without scoring it."""
+    batches = iter(loader)
+    for _ in range(limit):
+        batch = next(batches, None)
+        active = batch is not None
+        if dist.is_initialized():
+            available = torch.tensor(int(active), device=device)
+            dist.all_reduce(available)
+            if not available.item():
+                break
+        elif not active:
+            break
+        if not active:
+            batch = {"input_ids": torch.zeros((1, 2), dtype=torch.long, device=device)}
+        yield batch, active
 
 
 class EvalAPI:
+    def setup_validation(self, factory, data_config):
+        from functools import partial
+        self._build_loader = partial(factory, data_cfg=data_config, split="val")
+        self.dataloader = self._build_loader()
+
+    def validation_loader(self):
+        """Rebuild stateful streams on repeat evaluations to compare the same window."""
+        if getattr(self, "_started", False) and hasattr(self, "_build_loader"):
+            close = getattr(self.dataloader, "close", None)
+            if close:
+                close()
+            self.dataloader = self._build_loader()
+        self._started = True
+        return self.dataloader
+
     def __init__(
         self,
         name=None,  # name of evaluation
@@ -37,7 +73,8 @@ class EvalAPI:
         training = model.training
         model.eval()
         try:
-            return self._evaluate(wrapper_model, *args, **kwargs)
+            with preserve_rng():
+                return self._evaluate(wrapper_model, *args, **kwargs)
         finally:
             model.train(training)
 

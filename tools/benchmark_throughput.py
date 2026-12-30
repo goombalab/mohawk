@@ -1,6 +1,5 @@
 import argparse
 from pathlib import Path
-import sys
 
 
 def build_arg_parser():
@@ -36,18 +35,25 @@ def build_arg_parser():
     return parser
 
 
-if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-    build_arg_parser().print_help()
-    raise SystemExit(0)
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
+
+    prepare_cli(build_arg_parser)
 
 
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from components.generation import GenerationMixin, supports_cuda_graphs
-from utils.build_model import build_n_load_model, build_local_model, get_tokenizer, load_checkpoint_config
+from components.generation import GenerationMixin, random_prompt, supports_cuda_graphs
+from utils.build_model import build_n_load_model, build_local_model
+from utils.tokenizer import get_tokenizer
+from utils.checkpoints import load_checkpoint_config
 
-device = 'cuda'
+from utils.distributed import get_device
+
+device = get_device()
 
 
 def require_cuda():
@@ -120,9 +126,7 @@ def benchmark_generation_throughput(model, tokenizer, batch_size, max_gen_len, p
             raise ValueError("A tokenizer is required when prompt_len is not set")
         ids = tokenizer.encode("Hello, my dog is", return_tensors="pt").to(device).expand(batch_size, -1)
     else:
-        cfg = model.config
-        vocab = cfg.vocab_size if hasattr(cfg, "vocab_size") else cfg.input.vocab_size
-        ids = torch.randint(vocab, (batch_size, prompt_len), device=device)
+        ids = random_prompt(model, batch_size, prompt_len, device)
 
     # Warm up the same generation path and cache capacity as the timed run.
     _generate(model, ids, max_gen_len, [])

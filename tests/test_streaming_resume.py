@@ -118,6 +118,8 @@ def test_previous_packed_checkpoint_replays_without_retokenizing(sharded_stream,
     it = iter(source)
     next(it)
     state = source.state_dict()
+    state.pop("schedule")
+    state["source"].pop("layout")
     assert set(state) == {"source", "pending", "remaining", "skip"}
     assert set(state["source"]) == {"path", "name", "split", "index", "buffer_size"}
     expected = next(it)
@@ -370,7 +372,7 @@ def test_resume_drains_pending_rows_when_tokenizer_batch_size_changes(instructio
     (False, True, False), (True, True, False), (True, False, True), (True, True, True),
 ])
 def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed, masked, outer):
-    from distill.distill_steps.knowledge_distillation import assistant_targets
+    from distill.targets import assistant_targets
 
     cfg = instruction_stream
     cfg.Tokenize.assistant_only_loss = masked
@@ -441,3 +443,34 @@ def test_incompatible_shuffle_checkpoint_rejected(sharded_stream):
     source = HFDataset(**sharded_stream.HFDataset)
     with pytest.raises(ValueError, match="window-shuffled"):
         source.load_state_dict(dict(source.state_dict(), window=None))
+
+
+def test_resume_checks_source_and_layout(tmp_path, sharded_stream):
+    from dataloaders.sources import TokenFile
+
+    path = tmp_path / "ids.pt"
+    torch.save(torch.arange(64), path)
+    source = TokenFile(path, 4)
+    next(iter(source))
+    state = source.state_dict()
+    for other in (TokenFile(path, 8), TokenFile(path, 4, reserved_tokens=4)):
+        with pytest.raises(ValueError, match="layout"):
+            other.load_state_dict(state)
+    with pytest.raises(ValueError, match="worker layout"):
+        Batches(source, num_workers=2).load_state_dict(state)
+
+    original = setup_dataloader(sharded_stream)
+    snapshot = original.state_dict()
+    sharded_stream.PackingDataLoader.max_seq_len += 1
+    with pytest.raises(ValueError, match="packing schedule"):
+        setup_dataloader(sharded_stream).load_state_dict(snapshot)
+
+
+def test_json_resume_checks_files(tmp_path):
+    from dataloaders.sources import json_files
+
+    (tmp_path / "one.json").write_text('{"text":"one"}')
+    state = json_files(tmp_path).state_dict()
+    (tmp_path / "two.json").write_text('{"text":"two"}')
+    with pytest.raises(ValueError, match="different dataset"):
+        json_files(tmp_path).load_state_dict(state)

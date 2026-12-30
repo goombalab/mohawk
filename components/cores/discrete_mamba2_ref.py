@@ -120,7 +120,7 @@ def step(x, B, C, A_log, state):
     y = torch.einsum("bhn,bhpn->bhp", C, ssm_state)
     return y, ssm_state
 
-def materialize_mixer(A_log, B, C, D):
+def materialize_mixer(A_log, B, C, D, seq_idx=None):
     """
     Since the transfer matrix will be equated to the attention matrix,
     we need to support the form: torch.matmul(attn_weights, value_states).
@@ -132,6 +132,10 @@ def materialize_mixer(A_log, B, C, D):
     Return:
         T: (batch, n_heads, length, length)
     """
+    groups = A_log.size(2) // B.size(2)
+    if groups > 1:
+        B = B.repeat_interleave(groups, dim=2)
+        C = C.repeat_interleave(groups, dim=2)
     batch_size, length, n_heads, d_state = B.shape
     assert A_log.shape == (batch_size, length, n_heads)
     assert B.shape == C.shape == (batch_size, length, n_heads, d_state)
@@ -146,4 +150,6 @@ def materialize_mixer(A_log, B, C, D):
         T[:, :, torch.arange(length), torch.arange(length)] += D.view(1, n_heads, 1)
 
     T = rearrange(T, "b h z l -> b h l z")
+    if seq_idx is not None:
+        T.masked_fill_(seq_idx[:, None, :, None] != seq_idx[:, None, None, :], 0)
     return T

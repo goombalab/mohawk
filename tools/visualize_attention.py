@@ -7,12 +7,6 @@ import textwrap
 from pathlib import Path
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) in sys.path:
-    sys.path.remove(str(REPO_ROOT))
-sys.path.insert(0, str(REPO_ROOT))
-
-
 def build_arg_parser():
     parser = argparse.ArgumentParser(
         description="Visualize attention, recurrent transfer matrices, or hidden-state similarity for Mohawk and Hugging Face models."
@@ -68,16 +62,23 @@ def build_arg_parser():
     return parser
 
 
-if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-    build_arg_parser().print_help()
-    raise SystemExit(0)
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
+
+    prepare_cli(build_arg_parser)
 
 
 import torch
 import numpy as np
 from collections import Counter
 from hashlib import sha256
-from utils.build_model import build_n_load_model, get_tokenizer, import_model_registration_modules
+from utils.distributed import get_device
+from utils.retrieval import parse_heads
+from utils.build_model import build_n_load_model, import_model_registration_modules
+from utils.tokenizer import get_tokenizer
 
 def uniform_hash(s, mod=10**12):
     return str(int(sha256(s.encode()).hexdigest(), 16) % mod)
@@ -173,14 +174,6 @@ def visualize_attention_heads(
     canvas.save(file_name)
 
 
-def parse_heads(heads_arg):
-    selected = []
-    for item in heads_arg.split(","):
-        layer, head = item.split(":", 1)
-        selected.append((int(layer), int(head)))
-    return selected
-
-
 def parse_layers(layers_arg):
     selected = [int(item.strip()) for item in layers_arg.split(",") if item.strip()]
     if not selected:
@@ -246,10 +239,10 @@ if __name__ == "__main__":
     import_model_registration_modules(args.model_registration_module)
 
     model_name = args.model_name
-    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_device(args.device)
     model = build_n_load_model(
         model_name, device=device, local_files_only=args.local_files_only,
-        model_dtype=torch.bfloat16 if device.startswith("cuda") else torch.float32,
+        model_dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
     ).model.eval()
     tokenizer = get_tokenizer(model_name, local_files_only=args.local_files_only)
     input_text = example["question"]
@@ -270,7 +263,7 @@ if __name__ == "__main__":
         if args.mode == "attention":
             if not attentions or any(x is None for x in attentions):
                 raise RuntimeError("The loaded model did not return attention tensors.")
-            requested_heads = parse_heads(args.heads) if args.heads is not None else None
+            requested_heads = parse_heads(args.heads)
             heads_to_visualize = select_valid_heads(
                 attentions, requested_heads=requested_heads
             )

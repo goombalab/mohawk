@@ -2,7 +2,6 @@
 
 import argparse
 import contextlib
-import sys
 import time
 from functools import partial
 from pathlib import Path
@@ -22,7 +21,7 @@ def build_arg_parser():
         type=str,
         default="auto",
         choices=["auto", "float32", "float16", "bfloat16"],
-        help="Model dtype to use. 'auto' keeps a local Mohawk checkpoint's saved dtype when available.",
+        help="Model dtype to use. 'auto' uses BF16 on CUDA and the saved Mohawk dtype on CPU when available.",
     )
     # Sampling arguments
     parser.add_argument("--temperature", type=float, default=1.0)
@@ -41,36 +40,35 @@ def build_arg_parser():
     return parser
 
 
-if any(arg in {"-h", "--help"} for arg in sys.argv[1:]):
-    build_arg_parser().print_help()
-    raise SystemExit(0)
+if __name__ == "__main__":
+    if not __package__:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from utils.cli import prepare_cli
 
+    prepare_cli(build_arg_parser)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 import torch
 
-from utils.build_model import (
-    build_n_load_model,
-    get_tokenizer,
-    import_model_registration_modules,
-)
+from utils.build_model import build_n_load_model, import_model_registration_modules
+from utils.tokenizer import get_tokenizer
 
-device = "cuda" if torch.cuda.is_available() else "cpu"
+from utils.distributed import get_device
+
+device = get_device()
 
 def parse_args():
     return build_arg_parser().parse_args()
 
 
 def _maybe_cuda_synchronize():
-    if device == "cuda":
+    if device.type == "cuda":
         torch.cuda.synchronize()
 
 
 def _autocast_context(enabled):
-    if device != "cuda":
+    if device.type != "cuda":
         return contextlib.nullcontext()
     return torch.amp.autocast(device_type="cuda", enabled=enabled, dtype=torch.bfloat16)
 
@@ -120,13 +118,11 @@ def main():
     print(f"Number of parameters: {sum(p.numel() for p in model.parameters())}")
     print(f"Model dtype: {next(model.parameters()).dtype}")
 
-    from components.generation import supports_cuda_graphs
+    from components.generation import random_prompt, supports_cuda_graphs
 
     # Tokenize prompt
     if args.prompt is None:
-        input_ids = torch.randint(
-            1, 1000, (1, args.promptlen), dtype=torch.long, device=device
-        )
+        input_ids = random_prompt(model, 1, args.promptlen, device)
         attn_mask = torch.ones_like(input_ids, dtype=torch.long, device=device)
     else:
         tokens = tokenizer(args.prompt, return_tensors="pt")
@@ -151,7 +147,7 @@ def main():
         attention_mask=attn_mask,
         )
 
-    if device == "cuda" and supports_cuda_graphs(model):
+    if device.type == "cuda" and supports_cuda_graphs(model):
         generate_fn = partial(
             generate_fn,
             # Mamba GenerationMixin

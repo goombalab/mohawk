@@ -69,7 +69,7 @@ from lm_eval import simple_evaluate
 from utils.logging import logger, wandb
 from utils.config import Config
 from utils.build_model import build_n_load_model, import_model_registration_modules
-from utils.tokenizer import get_tokenizer
+from utils.tokenizer import ensure_bos, get_tokenizer
 from utils.checkpoints import model_backend, resolve_mohawk_checkpoint
 from utils.init_model import load_inference_wrapper
 from utils.utils import retry_http
@@ -178,18 +178,9 @@ class HFLM(HarnessLM):
 
     def tok_batch_encode(self, strings, padding_side="left", left_truncate_len=None, truncation=False):
         ids, mask = super().tok_batch_encode(strings, padding_side, left_truncate_len, truncation)
-        bos = self.tokenizer.bos_token_id
-        if self.add_bos_token and bos is not None:
-            rows = [row[valid.bool()] for row, valid in zip(ids, mask, strict=True)]
-            if any(not len(row) or row[0] != bos for row in rows):
-                rows = [row if len(row) and row[0] == bos else torch.nn.functional.pad(row, (1, 0), value=bos)
-                        for row in rows]
-                if left_truncate_len:
-                    rows = [torch.cat((row[:1], row[1:][-(left_truncate_len - 1):])) if left_truncate_len > 1
-                            else row[:1] for row in rows]
-                pad = partial(torch.nn.utils.rnn.pad_sequence, batch_first=True, padding_side=padding_side)
-                ids = pad(rows, padding_value=self.tokenizer.pad_token_id)
-                mask = pad([torch.ones_like(row) for row in rows])
+        if self.add_bos_token:
+            return ensure_bos(ids, mask, self.tokenizer, max_length=left_truncate_len,
+                              padding_side=padding_side, truncation_side="left")
         return ids, mask
 
 

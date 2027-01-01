@@ -65,7 +65,7 @@ import torch
 import torch.distributed as dist
 
 from dataloaders import setup_dataloader
-from distill.targets import assistant_targets, append_boundary_target
+from distill.targets import assistant_targets
 from components.teacher import teacher_forward
 from evals.eval_api import EvalAPI, evaluation_batches
 from utils.distributed import barrier, get_device, world_size
@@ -114,8 +114,6 @@ class evaluator(EvalAPI):
             labels = input_ids[:, 1:]
             if "assistant_masks" in batch:
                 valid = assistant_targets(batch)
-                if "next_assistant_token" in batch:
-                    labels = append_boundary_target(labels, batch["next_assistant_token"], batch)
             elif "attention_mask" in batch:
                 valid = batch["attention_mask"][:, 1:].bool()
             else:

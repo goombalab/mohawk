@@ -286,7 +286,7 @@ def test_packed_hybrid_document_isolation(device, tmp_path, offline_env):
             for length, token in ((65, 2), (90, 3), (38, 4), (110, 5)):
                 yield torch.full((length,), token)
 
-    packs = list(PackingDataLoader(Documents(), max_seq_len=136, continuous=True))
+    packs = list(PackingDataLoader(Documents(), max_seq_len=136, append_eos=True, strip_padding=False))
     ids, positions = [torch.stack([b[key] for b in packs]).to(device)
                       for key in ("input_ids", "position_ids")]
     assert torch.equal(ids == 101, positions == 0)

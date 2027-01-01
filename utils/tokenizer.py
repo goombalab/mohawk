@@ -1,5 +1,8 @@
 """Locate tokenizer assets for Hugging Face and native checkpoints."""
 import os
+from functools import partial
+
+import torch
 
 from transformers import AutoTokenizer
 
@@ -55,3 +58,23 @@ def _checkpoint_tokenizer(path):
         if source and offline is not None:
             break
     return source, bool(offline)
+
+
+def ensure_bos(ids, mask, tokenizer, *, max_length=None, padding_side="right", truncation_side="right"):
+    """Restore a missing BOS after tokenization or truncation, preserving the requested context side."""
+    bos = getattr(tokenizer, "bos_token_id", None)
+    if bos is None or (padding_side == "right" and ids.size(1) and (ids[:, 0] == bos).all()):
+        return ids, mask
+    if mask is None:
+        mask = torch.ones_like(ids)
+    rows = [row[valid.bool()] for row, valid in zip(ids, mask, strict=True)]
+    if padding_side == "left" and all(len(row) and row[0] == bos for row in rows):
+        return ids, mask
+
+    for i, row in enumerate(rows):
+        if not len(row) or row[0] != bos:
+            if max_length and truncation_side == "left":
+                row = row[max(0, len(row) - max_length + 1):]
+            rows[i] = torch.nn.functional.pad(row, (1, 0), value=bos)[:max_length]
+    pad = partial(torch.nn.utils.rnn.pad_sequence, batch_first=True, padding_side=padding_side)
+    return pad(rows, padding_value=tokenizer.pad_token_id), pad([mask.new_ones(len(row)) for row in rows])

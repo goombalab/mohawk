@@ -238,6 +238,8 @@ def test_original_round_robin_yaml_with_real_collators(monkeypatch):
     monkeypatch.setattr(datasets, "load_dataset", load)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: Tokenizer())
     data = load_config("configs/data/round_robin.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig
+    for child in data.RoundRobinLoader.train_data_configs:
+        child.TrainDataConfig.Tokenize.assistant_only_loss = False
     data.PackingDataLoader.max_seq_len = 6
     loader = setup_dataloader(data)
     assert next(iter(loader))["input_ids"].tolist() == [[1, 3, 1, 4, 1, 5]] * 3
@@ -299,7 +301,7 @@ def test_random_and_copying_yaml_sources(monkeypatch):
 @pytest.mark.parametrize("workers", [0, 2])
 def test_exact_epochs_rotate_worker_remainders(instruction_stream, workers):
     source = Repeat(setup_dataloader(instruction_stream))
-    packed = PackingDataLoader(source, continuous=True, max_seq_len=6, epoch_tokens=15, epochs=4, num_batches=10)
+    packed = PackingDataLoader(source, append_eos=True, strip_padding=False, max_seq_len=6, epoch_tokens=15, epochs=4, num_batches=10)
     loader = Batches(packed, num_workers=workers)
     batches = list(islice(loader, 10))
     assert sum(int(b["attention_mask"].sum()) for b in batches) == 60
@@ -386,3 +388,54 @@ def test_synthetic_generation_keeps_process_random_state(monkeypatch):
     assert [a.generate_random_uuid() for _ in range(3)] == [b.generate_random_uuid() for _ in range(3)]
     assert random.getstate() == python
     np.testing.assert_equal(np.random.get_state(), numpy)
+
+
+@pytest.mark.parametrize("name,subset,length,batched", [
+    ("c4_packed", "en", 2048, True),
+    ("fineweb_packed", "default", 2048, False),
+    ("fineweb_edu_4plus", "default", 2048, True),
+    ("finemath_packed", "finemath-4plus", 2048, False),
+    ("hermes_packed", None, 4096, True),
+])
+def test_packed_presets_share_defaults(name, subset, length, batched):
+    data = load_config(f"configs/data/{name}.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig
+    stages = ["HFDataset", "Tokenize", "CycleDataLoader", "PackingDataLoader"]
+    assert data.loaders == stages + (["TorchDataLoader"] if batched else [])
+    assert data.HFDataset.get("name") == subset
+    assert data.HFDataset.streaming and data.HFDataset.checkpointable
+    assert data.PackingDataLoader.to_dict() == dict(max_seq_len=length, append_eos=True, strip_padding=False)
+    assert "full_documents" not in data.Tokenize
+
+
+@pytest.mark.parametrize("tokenize", ["Tokenize", "TokenizedDataLoader"])
+def test_tokenization_follows_packer_through_cycle(tokenize, hf_rows, chat_tokenizer, monkeypatch):
+    hf_rows({"text": ["one two three"]})
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
+    cfg = Config(loaders=["HFDataset", tokenize], HFDataset=Config(path="local", shuffle_buffer_size=0))
+    cfg[tokenize] = Config(tokenizer="local", collate_type="text", max_seq_len=2)
+    assert next(iter(setup_dataloader(cfg))).tolist() == [[1, 9]]
+    cfg.loaders += ["CycleDataLoader", "PackingDataLoader"]
+    cfg.CycleDataLoader = Config()
+    cfg.PackingDataLoader = Config(max_seq_len=5, append_eos=True, strip_padding=False)
+    expected = next(iter(setup_dataloader(cfg)))
+    assert expected["input_ids"].tolist() == [1, 9, 10, 11, 2]
+    cfg[tokenize].continuous = True
+    cfg.PackingDataLoader = Config(max_seq_len=5, continuous=True)
+    torch.testing.assert_close(next(iter(setup_dataloader(cfg))), expected)
+
+
+@pytest.mark.parametrize("chat_first", [False, True])
+def test_mixed_text_and_chat_supervise_text_and_replies_only(monkeypatch, hf_rows, chat_tokenizer, chat_first):
+    from distill.targets import assistant_targets
+
+    hf_rows({"text": ["one"], "messages": [[{"role": "user", "content": "two"},
+                                           {"role": "assistant", "content": "three"}]]})
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
+    data = load_config("configs/data/round_robin.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig
+    sources = data.RoundRobinLoader.train_data_configs[:2]
+    data.RoundRobinLoader.train_data_configs = sources[::-1] if chat_first else sources
+    data.PackingDataLoader.max_seq_len = 9
+    data.TorchDataLoader.batch_size = 1
+    batch = next(iter(setup_dataloader(data)))
+    targets = batch["input_ids"][:, 1:][assistant_targets(batch)]
+    assert targets.tolist() == ([11, 9] if chat_first else [9, 11])

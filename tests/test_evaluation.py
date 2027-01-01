@@ -221,6 +221,8 @@ def test_benchmark_preserves_bos_after_left_truncation(chat_tokenizer):
               max_length=4, add_bos_token=True)
     ids, mask = lm.tok_batch_encode(["bos one", "one two three one two"], left_truncate_len=4)
     assert [row[m.bool()].tolist() for row, m in zip(ids, mask, strict=True)] == [[1, 9], [1, 11, 9, 10]]
+    ids, mask = lm.tok_batch_encode(["one two"], left_truncate_len=1)
+    assert ids.tolist() == [[1]] and mask.all()
 
     seen = []
     def capture(module, args, kwargs):

@@ -1,7 +1,3 @@
-LOAD: [configs/data/fineweb_edu.yaml]
+LOAD: [configs/data/fineweb_edu.yaml, configs/data/_packed.yaml]
 TrainDataConfig:
-  loaders: [CycleDataLoader, PackingDataLoader]
-  HFDataset: {streaming: true, checkpointable: true, name: default}
-  Tokenize: {continuous: true}
-  CycleDataLoader: {}
-  PackingDataLoader: {continuous: true, max_seq_len: 2048}
+  HFDataset: {name: default}

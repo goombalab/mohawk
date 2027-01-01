@@ -70,6 +70,8 @@ def streams(monkeypatch):
         sources = ([item.TrainDataConfig for item in cfg.RoundRobinLoader.train_data_configs]
                    if "RoundRobinLoader" in cfg else [cfg])
         for source in sources:
+            if name == "hermes_packed":
+                source.Tokenize.assistant_only_loss = False
             source.HFDataset.shuffle_buffer_size = 0
             source.PackingDataLoader.max_seq_len = length
             source.PackingDataLoader.epoch_tokens = epoch_tokens

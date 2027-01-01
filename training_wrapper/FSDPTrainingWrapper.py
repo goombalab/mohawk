@@ -18,6 +18,8 @@ class _GenerationFSDP(FSDP):
 
 
 class FSDPTrainingWrapper(BaseTrainingWrapper):
+    _autocast_validation = False
+
     def _prepare_model(self, sharding_strategy="HYBRID_SHARD", cpu_offload=False,
                        activation_checkpointing=True, **kwargs):
         self.cpu_offload = cpu_offload
@@ -36,10 +38,7 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         return self._model.module
     
     def __call__(self, *args, **kwargs):
-        # FSDP leaves the replicated embedding in FP32. Full-model evaluation
-        # needs autocast for both the first block and the tied output projection.
-        if (self.mixed_precision and not self.model.training and self.mode == "train"
-                and self.config.TrainConfig.get("replicate_frozen_embedding", False)):
+        if self._autocast_validation and not self.model.training:
             return super().__call__(*args, **kwargs)
         if self.mode == "inference":
             with torch.no_grad():
@@ -131,7 +130,10 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
 
         # Layerwise alignment never looks up tokens. Sharding the frozen
         # embedding on the root gathers it again for every layer invocation.
-        if self.mode == "train" and self.config.TrainConfig.get("replicate_frozen_embedding", False):
+        replicated = self.mode == "train" and self.config.TrainConfig.get("replicate_frozen_embedding", False)
+        # Validation needs autocast for the replicated FP32 embedding and tied projection.
+        self._autocast_validation = replicated and self.mixed_precision
+        if replicated:
             embedding = self._model.backbone.embedding
             if embedding.weight.requires_grad:
                 raise ValueError("Only a frozen embedding can be excluded from FSDP")

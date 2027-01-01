@@ -51,8 +51,8 @@ def test_llamba_3b_matrix_mapping_stays_within_kv_groups():
              assistant_masks=[[0, 0, 1, 1, 0], [1, 0, 1, 0, 1]]),
         [[0, 1, 1, 0, 0], [0, 0, 0, 1, 0]], id="assistant-preceding-logit"),
     pytest.param(
-        dict(attention_mask=[[1, 1, 1, 0]], assistant_masks=[[0, 0, 0, 0]], next_assistant_token=[4]),
-        [[0, 0, 1, 0]], id="reply-across-blocks"),
+        dict(attention_mask=[[1, 1, 1, 0]], assistant_masks=[[0, 0, 1, 1]]),
+        [[0, 1, 0, 0]], id="reply-ends-at-last-real-token"),
     pytest.param(
         dict(attention_mask=[[1, 1, 0, 0], [1, 1, 1, 0]]),
         [[1, 1, 0, 0], [1, 1, 1, 0]], id="full-sequence-padding"),

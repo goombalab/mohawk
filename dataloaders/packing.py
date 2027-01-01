@@ -38,9 +38,9 @@ class Repeat(Stream):
 class PackingDataLoader(Stream):
     """Pack documents with independent positions and a BOS at each start."""
 
-    def __init__(self, iterable, max_seq_len=2048, continuous=False, epoch_tokens=None,
+    def __init__(self, iterable, max_seq_len=2048, append_eos=False, epoch_tokens=None,
                  reserved_tokens=0, reserve_before_workers=False, epochs=None, num_batches=None,
-                 worker_batch_size=1, worker_blocks=None, block_offset=0, **kwargs):
+                 worker_batch_size=1, worker_blocks=None, block_offset=0, strip_padding=True, **kwargs):
         super().__init__(iterable, **kwargs)
         if epoch_tokens is not None and epoch_tokens <= 0:
             raise ValueError("epoch_tokens must be positive")
@@ -61,7 +61,8 @@ class PackingDataLoader(Stream):
         self.reservation = (reserved_tokens, reserve_before_workers)
         self.reserved_tokens = reserved_tokens
         self.skip = None
-        self.continuous = continuous
+        self.append_eos = append_eos
+        self.strip_padding = strip_padding
         self.max_seq_len = max_seq_len
         self.bos_token = iterable.tokenizer.bos_token_id
         self.eos_token = iterable.tokenizer.eos_token_id
@@ -108,7 +109,7 @@ class PackingDataLoader(Stream):
             mask = masks[i] if masks is not None else None
             if attention is not None:
                 keep = attention.reshape_as(rows)[i].bool()
-            elif not self.continuous and self.pad_token not in (None, self.eos_token):
+            elif self.strip_padding and self.pad_token not in (None, self.eos_token):
                 keep = ids != self.pad_token
             else:
                 yield ids, mask
@@ -128,7 +129,7 @@ class PackingDataLoader(Stream):
                 ids = F.pad(ids, (1, 0), value=self.bos_token)
                 if mask is not None:
                     mask = F.pad(mask, (1, 0))
-            if (self.continuous or self.pad_token == self.eos_token) and self.eos_token is not None and ids[-1] != self.eos_token:
+            if (self.append_eos or self.pad_token == self.eos_token) and self.eos_token is not None and ids[-1] != self.eos_token:
                 ids = F.pad(ids, (0, 1), value=self.eos_token)
                 if mask is not None:
                     mask = F.pad(mask, (0, 1))
@@ -213,7 +214,6 @@ class PackingDataLoader(Stream):
             batch = {"input_ids": ids, "position_ids": positions, "attention_mask": torch.arange(length) < used}
             if masks is not None:
                 batch["assistant_masks"] = masks
-                batch["next_assistant_token"] = ids.new_tensor(-100)
             yield batch
             if used < limit:
                 return
@@ -228,12 +228,25 @@ class PackingDataLoader(Stream):
         return state
 
     def _schedule(self):
-        return (self.epoch_tokens, self.epochs, self.num_batches, self.worker_batch_size,
-                self.max_seq_len, self.continuous, self.reservation, self.worker_blocks, self.block_offset,
-                "document_bos", self.assistant_only_loss)
+        return dict(epoch_tokens=self.epoch_tokens, epochs=self.epochs, num_batches=self.num_batches,
+                    worker_batch_size=self.worker_batch_size, max_seq_len=self.max_seq_len,
+                    append_eos=self.append_eos, strip_padding=self.strip_padding,
+                    reservation=self.reservation, worker_blocks=self.worker_blocks, block_offset=self.block_offset,
+                    format="document_bos", assistant_only_loss=self.assistant_only_loss)
 
     def load_state_dict(self, state):
-        if tuple(state.get("schedule", ())) != self._schedule():
+        schedule = state.get("schedule")
+        if isinstance(schedule, (tuple, list)) and len(schedule) == 11:
+            # Document-isolated checkpoints used one boolean, then an optional pair.
+            policy = schedule[5]
+            if isinstance(policy, bool):
+                policy = (policy, not policy)
+            if isinstance(policy, (tuple, list)) and len(policy) == 2:
+                keys = ("epoch_tokens", "epochs", "num_batches", "worker_batch_size", "max_seq_len",
+                        "append_eos", "strip_padding", "reservation", "worker_blocks", "block_offset",
+                        "format", "assistant_only_loss")
+                schedule = dict(zip(keys, (*schedule[:5], *policy, *schedule[6:]), strict=True))
+        if schedule != self._schedule():
             raise ValueError("Cannot change packing schedule or assistant_only_loss on resume")
         self.block_index = state.get("block_index", 0)
         self.epoch_index = state.get("epoch_index", 0)

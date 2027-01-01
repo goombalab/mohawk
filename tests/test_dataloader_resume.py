@@ -101,6 +101,7 @@ def test_packed_resume_preserves_buffer_and_mixture_position(name, streams):
         source.PackingDataLoader.max_seq_len = 5
         source.HFDataset.shuffle_buffer_size = 2
         if name == "hermes_packed":
+            source.Tokenize.assistant_only_loss = False
             source.PackingDataLoader.epoch_tokens = 8
     _, _, state = check_replay(data, 3, 5)
     assert "consumed_batches" not in state
@@ -257,26 +258,27 @@ def reply_source(hf_rows):
     return lambda: HFDataset("local", shuffle_buffer_size=0)
 
 
-@pytest.mark.parametrize("continuous", [True, False])
-def test_assistant_only_packing_and_replay(chat_tokenizer, continuous, reply_source):
+@pytest.mark.parametrize("full_documents", [True, False])
+def test_assistant_only_packing_and_replay(chat_tokenizer, full_documents, reply_source):
     from dataloaders import TokenizedDataLoader, pad
 
     def tokens():
-        return TokenizedDataLoader(reply_source(), chat_tokenizer, "instruction", continuous=continuous,
+        return TokenizedDataLoader(reply_source(), chat_tokenizer, "instruction", full_documents=full_documents,
                                    assistant_only_loss=True)
 
     padded = next(iter(pad(tokens(), max_seq_len=10)))
     assert padded["assistant_masks"].nonzero().flatten().tolist() == [4, 5]
-    length = 3 if continuous else 8
-    packed = PackingDataLoader(tokens(), max_seq_len=length, continuous=continuous)
+    length = 3 if full_documents else 8
+    packed = PackingDataLoader(tokens(), max_seq_len=length, append_eos=full_documents, strip_padding=not full_documents)
     it = iter(packed)
     first = next(it)
-    if not continuous:
+    if not full_documents:
         assert first["assistant_masks"].nonzero().flatten().tolist() == [5, 6]
         return
     assert not first["assistant_masks"].any()
-    restored, state = restore(packed, lambda: PackingDataLoader(tokens(), max_seq_len=length, continuous=True))
-    assert "pending_mask" not in state and first["next_assistant_token"] == -100
+    restored, state = restore(packed, lambda: PackingDataLoader(
+        tokens(), max_seq_len=length, append_eos=True, strip_padding=False))
+    assert "pending_mask" not in state and "next_assistant_token" not in first
     expected = list(it)
     assert len(expected) == 3
     assert all(b["input_ids"].tolist() == [1, 5, 9] and not b["assistant_masks"].any() for b in expected)
@@ -328,13 +330,12 @@ def test_hermes_mask_and_epoch_replay(chat_tokenizer, monkeypatch, hf_rows, work
     }, shards=4)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
     cfg = load_config("configs/data/hermes_packed.yaml", {"TeacherConfig.dir": "local"}).TrainDataConfig
-    cfg.Tokenize.assistant_only_loss = True
     cfg.TorchDataLoader.num_workers = workers
     if filtered:
         cfg.HFDataset.shuffle_buffer_size = 0
         cfg.HFDataset.min_score = 2
         cfg.Tokenize.batch_size = cfg.TorchDataLoader.batch_size = 2
-        cfg.PackingDataLoader = Config(continuous=True, epoch_tokens=40, epochs=4, max_seq_len=7,
+        cfg.PackingDataLoader = Config(append_eos=True, strip_padding=False, epoch_tokens=40, epochs=4, max_seq_len=7,
                                        num_batches=12, worker_batch_size=2)
         prefix, tail, _ = check_replay(cfg, 5, 7)
         assert sum(int(b["attention_mask"].sum()) for b in prefix + tail) == 160
@@ -357,8 +358,8 @@ def test_batched_resume_across_epoch_boundaries(instruction_stream, shuffle, sco
     cfg.loaders.extend(["CycleDataLoader", "PackingDataLoader", "TorchDataLoader"])
     cfg.CycleDataLoader = Config()
     cfg.TorchDataLoader = Config(batch_size=1, num_workers=workers)
-    cfg.PackingDataLoader = Config(continuous=True, max_seq_len=5, epoch_tokens=37, epochs=4, num_batches=30)
-    cfg.Tokenize.continuous = not resize
+    cfg.PackingDataLoader = Config(append_eos=True, strip_padding=False, max_seq_len=5, epoch_tokens=37, epochs=4, num_batches=30)
+    cfg.Tokenize.full_documents = not resize
     resumed = deepcopy(cfg)
     if resize:
         resumed.Tokenize.batch_size = 1
@@ -372,7 +373,7 @@ def test_exact_mixed_epochs_distribute_partial_rounds(instruction_stream):
 
     instruction_stream.loaders.extend(["CycleDataLoader", "PackingDataLoader"])
     instruction_stream.CycleDataLoader = Config()
-    instruction_stream.PackingDataLoader = Config(max_seq_len=6, continuous=True)
+    instruction_stream.PackingDataLoader = Config(max_seq_len=6, append_eos=True, strip_padding=False)
     children = [Config(TrainDataConfig=deepcopy(instruction_stream)) for _ in range(2)]
     data = Config(loaders=["RoundRobinLoader", "TorchDataLoader"],
                   RoundRobinLoader=Config(train_data_configs=children),
@@ -387,7 +388,7 @@ def test_exact_mixed_epochs_distribute_partial_rounds(instruction_stream):
 def test_resume_drains_pending_rows_when_tokenizer_batch_size_changes(instruction_stream, size):
     cfg = instruction_stream
     cfg.loaders.extend(["PackingDataLoader", "TorchDataLoader"])
-    cfg.PackingDataLoader = Config(max_seq_len=5, continuous=True)
+    cfg.PackingDataLoader = Config(max_seq_len=5, append_eos=True, strip_padding=False)
     cfg.TorchDataLoader = Config(batch_size=1)
     resumed = deepcopy(cfg)
     resumed.Tokenize.batch_size = size
@@ -405,7 +406,7 @@ def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed,
     cfg.Tokenize.assistant_only_loss = masked
     if packed:
         cfg.loaders.append("PackingDataLoader")
-        cfg.PackingDataLoader = Config(max_seq_len=7, continuous=True)
+        cfg.PackingDataLoader = Config(max_seq_len=7, append_eos=True, strip_padding=False)
     paths = []
     for index in range(2):
         cfg.HFDataset.skip_samples = index
@@ -423,14 +424,14 @@ def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed,
         if not outer:
             assert int(assistant_targets(first).sum()) == 3
         if packed:
-            assert first["next_assistant_token"].shape == (size,)
-            assert assistant_targets(first).shape == (size, 7)
+            assert "next_assistant_token" not in first
+            assert assistant_targets(first).shape == (size, 6)
 
 
 @pytest.mark.parametrize("key,value", [("min_score", 2), ("skip_samples", 1), ("epoch_tokens", 7),
                                        ("max_seq_len", 8), ("epochs", 3)])
 def test_resume_rejects_changed_stream_at_epoch_end(instruction_stream, key, value):
-    options = dict(continuous=True, max_seq_len=6, epoch_tokens=6, epochs=2, num_batches=2)
+    options = dict(append_eos=True, strip_padding=False, max_seq_len=6, epoch_tokens=6, epochs=2, num_batches=2)
 
     def make():
         return PackingDataLoader(Repeat(setup_dataloader(instruction_stream)), **options)
@@ -449,7 +450,7 @@ def test_resume_rejects_changed_stream_at_epoch_end(instruction_stream, key, val
 
 @pytest.mark.parametrize("change", ["template", "max_seq_len", "pack_length", "mode", "drop_last"])
 def test_chat_resume_validates_settings_even_without_epoch_budget(instruction_stream, chat_tokenizer, change):
-    opts = dict(max_seq_len=5, continuous=True)
+    opts = dict(max_seq_len=5, append_eos=True, strip_padding=False)
     original = PackingDataLoader(setup_dataloader(instruction_stream), **opts)
     next(iter(original))
     state = original.state_dict()
@@ -458,7 +459,7 @@ def test_chat_resume_validates_settings_even_without_epoch_budget(instruction_st
     elif change == "pack_length":
         opts["max_seq_len"] = 6
     elif change == "mode":
-        opts["continuous"] = False
+        opts["append_eos"] = False
     else:
         instruction_stream.Tokenize[change] = 4 if change == "max_seq_len" else True
     with pytest.raises(ValueError, match="tokenization|packing schedule"):
@@ -501,3 +502,68 @@ def test_json_resume_checks_files(tmp_path):
     (tmp_path / "two.json").write_text('{"text":"two"}')
     with pytest.raises(ValueError, match="different dataset"):
         json_files(tmp_path).load_state_dict(state)
+
+
+@pytest.mark.parametrize("legacy_policy", [True, False, (True, True), (False, False)])
+def test_packing_schedule_migration_replays_exactly(reply_source, chat_tokenizer, legacy_policy):
+    eos, strip = (legacy_policy, not legacy_policy) if isinstance(legacy_policy, bool) else legacy_policy
+
+    def make(**overrides):
+        from dataloaders import TokenizedDataLoader
+
+        tokens = TokenizedDataLoader(reply_source(), chat_tokenizer, "instruction", assistant_only_loss=True)
+        settings = dict(append_eos=eos, strip_padding=strip, max_seq_len=8)
+        return PackingDataLoader(tokens, **(settings | overrides))
+
+    loader = make()
+    iterator = iter(loader)
+    next(iterator)
+    state = loader.state_dict()
+    schedule = state["schedule"]
+    assert schedule["append_eos"] is eos and schedule["strip_padding"] is strip
+    state["schedule"] = (None, None, None, 1, 8, legacy_policy, (0, False), None, 0, "document_bos", True)
+    for change in (dict(append_eos=not eos), dict(strip_padding=not strip)):
+        with pytest.raises(ValueError, match="packing schedule"):
+            make(**change).load_state_dict(state)
+    restored = make()
+    restored.load_state_dict(state)
+    assert restored.state_dict()["schedule"] == schedule
+    expected = list(iterator)
+    assert expected
+    torch.testing.assert_close(list(restored), expected, rtol=0, atol=0)
+
+
+def test_inferred_packing_resumes_chat_with_pending_rows(instruction_stream):
+    cfg = instruction_stream
+    cfg.loaders.append("PackingDataLoader")
+    cfg.PackingDataLoader = Config(max_seq_len=6, append_eos=True)
+    old = deepcopy(cfg)
+    old.Tokenize.full_documents = False
+    original = setup_dataloader(old)
+    iterator = iter(original)
+    next(iterator)
+    state = original.state_dict()
+    assert state["source"]["pending"]
+    restored = setup_dataloader(cfg)
+    restored.load_state_dict(state)
+    torch.testing.assert_close(list(restored), list(iterator), rtol=0, atol=0)
+
+
+def test_saved_phi_chain_keeps_tokenizer_special_tokens_on_resume(hf_rows, chat_tokenizer, monkeypatch):
+    from tokenizers.processors import TemplateProcessing
+
+    chat_tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="bos $A eos", special_tokens=[("bos", 1), ("eos", 2)])
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
+    hf_rows({"text": ["one", "two", "three"] * 8})
+    data = Config(loaders=["HFDataset", "Tokenize", "PackingDataLoader"],
+                  HFDataset=Config(path="local", shuffle_buffer_size=0),
+                  Tokenize=Config(tokenizer="local", collate_type="text"),
+                  PackingDataLoader=Config(max_seq_len=6))
+    old = deepcopy(data)
+    old.Tokenize.full_documents = False
+    original = setup_dataloader(old)
+    iterator = iter(original)
+    assert next(iterator)["input_ids"].tolist() == [1, 9, 2, 1, 10, 2]
+    restored, _ = restore(original, lambda: setup_dataloader(data))
+    torch.testing.assert_close(list(restored), list(iterator), rtol=0, atol=0)

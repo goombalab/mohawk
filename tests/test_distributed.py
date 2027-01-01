@@ -254,6 +254,7 @@ def test_fsdp_validation_with_replicated_embedding(tmp_path):
     dist.init_process_group("gloo", init_method=(tmp_path / "init").as_uri(), rank=0, world_size=1)
     try:
         wrapper._setup_fsdp("SHARD_GRAD_OP", False)
+        cfg.TrainConfig.replicate_frozen_embedding = False  # Validation uses the actual FSDP setup.
         wrapper.model.eval()
         with torch.no_grad():
             torch.testing.assert_close(wrapper(tokens), expected)

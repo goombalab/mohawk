@@ -1,0 +1,5 @@
+TrainDataConfig:
+  loaders: [CycleDataLoader, PackingDataLoader]
+  HFDataset: {streaming: true, checkpointable: true}
+  CycleDataLoader: {}
+  PackingDataLoader: {append_eos: true, strip_padding: false, max_seq_len: 2048}

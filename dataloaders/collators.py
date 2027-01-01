@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
-from utils.tokenizer import get_tokenizer
+from utils.tokenizer import ensure_bos, get_tokenizer
 from .checkpointing import Stream
 
 
@@ -24,10 +24,7 @@ def with_masks(sample):
 
 
 def collate_rows(samples, pad_id=0, max_length=None):
-    """Collate independent examples, keeping scalar boundary labels scalar."""
-    if isinstance(samples[0], dict) and "next_assistant_token" in samples[0]:
-        return torch.utils.data.default_collate(samples)
-
+    """Collate independent examples, padding each field to the batch width."""
     def padded(rows, value):
         sequences = [seq[:max_length] for row in rows for seq in torch.atleast_2d(row)]
         if value is None:
@@ -163,7 +160,7 @@ def _content_spans(conversations, texts, render):
 
 
 def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, return_dict,
-             continuous, assistant_only_loss, include_attention=False, packing=False, max_length=None):
+             full_documents, assistant_only_loss, truncation, include_attention=False, max_length=None):
     if kind == "kv_retrieval":
         example, = batch
         prefix, _ = example.rsplit(" ", 1)
@@ -171,12 +168,16 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
         ids = tokenizer.encode(example)
         if ids[:len(prompt)] != prompt:
             raise ValueError("Tokenizer merged the answer with the prompt")
+        bos = getattr(tokenizer, "bos_token_id", None)
+        if bos is not None and ids[:1] != [bos]:
+            return torch.tensor([bos, *ids]), len(prompt) + 1
         return torch.tensor(ids), len(prompt)
     if kind == "classic":
         return torch.cat([torch.as_tensor(row["input_ids"]) for row in batch]).int()
 
-    options = dict(padding=True, truncation=not packing, return_tensors="pt", return_attention_mask=include_attention)
-    if max_length is not None and not packing and not continuous:
+    options = dict(padding=not full_documents or len(batch) > 1, truncation=truncation,
+                   return_tensors="pt", return_attention_mask=include_attention)
+    if max_length is not None and truncation:
         options["max_length"] = max_length
     if kind == "raw":
         encoded = tokenizer(batch, **options)
@@ -198,13 +199,16 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
                 result[key.replace("_ids", "_mask")] = tokens["attention_mask"]
         return result
 
-    if continuous:
-        options.update(padding=len(batch) > 1, truncation=False)
     if kind == "text":
-        if continuous:
+        if full_documents:
             options["add_special_tokens"] = False
         texts = [_first(row, "text", "data", "content") for row in batch]
         encoded = tokenizer(texts, **options)
+        if not full_documents:
+            ids, mask = ensure_bos(encoded["input_ids"], encoded.get("attention_mask"), tokenizer,
+                                   max_length=options.get("max_length"))
+            # Auxiliary tokenizer fields still have the pre-BOS sequence width.
+            return {"input_ids": ids, "attention_mask": mask} if include_attention else ids
         return dict(encoded) if include_attention else encoded["input_ids"]
     if kind == "instruction":
         conversations = [[{"role": "user", "content": prompt},
@@ -222,14 +226,17 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
 
 
 def setup_collate_fn(collate_type, tokenizer, chat_template=None, add_generation_prompt=False,
-                     return_dict=False, continuous=False, assistant_only_loss=False):
-    if assistant_only_loss and (collate_type not in {"instruction", "conversation"} or return_dict):
+                     return_dict=False, full_documents=False, assistant_only_loss=None, *, truncation=True):
+    chat = collate_type in {"instruction", "conversation"} and not return_dict
+    if assistant_only_loss is None:
+        assistant_only_loss = chat
+    elif assistant_only_loss and not chat:
         raise ValueError("assistant_only_loss requires conversation or instruction chat formatting")
     if collate_type not in {"raw", "classic", "instruction", "conversation", "preference", "text", "kv_retrieval"}:
         raise ValueError(f"Dataset type {collate_type} not found.")
     return partial(_collate, tokenizer=tokenizer, kind=collate_type, chat_template=chat_template,
-                   add_generation_prompt=add_generation_prompt, return_dict=return_dict, continuous=continuous,
-                   assistant_only_loss=assistant_only_loss)
+                   add_generation_prompt=add_generation_prompt, return_dict=return_dict, full_documents=full_documents,
+                   assistant_only_loss=assistant_only_loss, truncation=truncation and not full_documents)
 
 
 def _pad(sample, *, length, value, record_mask=False):
@@ -256,8 +263,8 @@ class TokenizedDataLoader(Stream):
     """Map the existing collator over documents without a nested DataLoader."""
 
     def __init__(self, iterable, tokenizer, collate_type, chat_template=None,
-                 add_generation_prompt=False, return_dict=False, continuous=False,
-                 local_files_only=False, batch_size=1, drop_last=False, assistant_only_loss=False,
+                 add_generation_prompt=False, return_dict=False, full_documents=False,
+                 local_files_only=False, batch_size=1, drop_last=False, assistant_only_loss=None,
                  max_seq_len=None, unbatched=False, **kwargs):
         super().__init__(iterable, max_seq_len=max_seq_len)
         if isinstance(tokenizer, (str, Path)):
@@ -267,7 +274,6 @@ class TokenizedDataLoader(Stream):
         if chat_template is not None:
             chat_template = Path(chat_template).read_text()
         self.tokenizer = tokenizer
-        self.assistant_only_loss = assistant_only_loss
         self.batch_size = batch_size
         self.drop_last = drop_last
         self.responses = collate_type == "preference" or (collate_type == "instruction" and return_dict)
@@ -275,17 +281,19 @@ class TokenizedDataLoader(Stream):
         self.buffered = self.chat or (unbatched and collate_type in {"text", "raw"})
         self.variable_length = self.buffered
         self.include_attention = self.responses or (batch_size > 1 and (
-            self.buffered or continuous or getattr(tokenizer, "pad_token_id", None) == getattr(tokenizer, "eos_token_id", None)
+            self.buffered or full_documents or getattr(tokenizer, "pad_token_id", None) == getattr(tokenizer, "eos_token_id", None)
         ))
+        self.collate = setup_collate_fn(collate_type, tokenizer, chat_template,
+                                        add_generation_prompt, return_dict, full_documents, assistant_only_loss,
+                                        truncation=not self.chat and self.max_seq_len is not None)
+        self.assistant_only_loss = self.collate.keywords["assistant_only_loss"]
         # The tokenizer batch size is only an optimization. Saved rows can
         # be drained with any batch size before reading from the source.
-        self.tokenization = (collate_type, return_dict, continuous, assistant_only_loss, max_seq_len,
+        self.tokenization = (collate_type, return_dict, full_documents, self.assistant_only_loss, max_seq_len,
                              add_generation_prompt, chat_template or getattr(tokenizer, "chat_template", None),
                              getattr(tokenizer, "name_or_path", None), getattr(tokenizer, "pad_token_id", None),
                              getattr(tokenizer, "eos_token_id", None), getattr(tokenizer, "bos_token_id", None),
                              batch_size if drop_last else None)
-        self.collate = setup_collate_fn(collate_type, tokenizer, chat_template,
-                                        add_generation_prompt, return_dict, continuous, assistant_only_loss)
 
     def state_dict(self):
         state = super().state_dict()
@@ -294,7 +302,12 @@ class TokenizedDataLoader(Stream):
         return state
 
     def load_state_dict(self, state):
-        if "tokenization" in state and state["tokenization"] != self.tokenization:
+        saved = state.get("tokenization", self.tokenization)
+        if self.chat and len(saved) == len(self.tokenization):
+            # Chat templates always supply special tokens and the loader never truncates chat.
+            # Older configs could omit the now-inferred full-document flag.
+            saved = (*saved[:2], self.tokenization[2], *saved[3:])
+        if saved != self.tokenization:
             raise ValueError("Cannot change tokenization or assistant_only_loss on resume")
         # Older tokenizers handed whole batches to the packer. In those
         # snapshots the packer already owns the remaining rows.
@@ -309,8 +322,7 @@ class TokenizedDataLoader(Stream):
         while batch := list(islice(source, self.batch_size)):
             if self.drop_last and len(batch) < self.batch_size:
                 return
-            encoded = self.collate(batch, include_attention=self.include_attention,
-                                   packing=self.chat or self.max_seq_len is None, max_length=self.max_seq_len)
+            encoded = self.collate(batch, include_attention=self.include_attention, max_length=self.max_seq_len)
             if not self.buffered:
                 yield encoded
                 continue

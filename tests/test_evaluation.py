@@ -211,6 +211,29 @@ def test_fixed_perplexity_window_and_short_updates(tmp_path):
 
 
 @pytest.mark.usefixtures("offline")
+def test_benchmark_preserves_bos_after_left_truncation(chat_tokenizer):
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from evals.benchmark import HFLM
+
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=len(chat_tokenizer), hidden_size=16,
+                                          num_hidden_layers=1, num_attention_heads=2, intermediate_size=32))
+    lm = HFLM(model, tokenizer=chat_tokenizer, backend="causal", device="cpu",
+              max_length=4, add_bos_token=True)
+    ids, mask = lm.tok_batch_encode(["bos one", "one two three one two"], left_truncate_len=4)
+    assert [row[m.bool()].tolist() for row, m in zip(ids, mask, strict=True)] == [[1, 9], [1, 11, 9, 10]]
+    ids, mask = lm.tok_batch_encode(["one two"], left_truncate_len=1)
+    assert ids.tolist() == [[1]] and mask.all()
+
+    seen = []
+    def capture(module, args, kwargs):
+        seen.extend((args[0] if args else kwargs["input_ids"]).tolist())
+
+    with model.register_forward_pre_hook(capture, with_kwargs=True):
+        lm._loglikelihood_tokens([(None, [1, 9, 10, 11, 9], [10, 11])], disable_tqdm=True)
+    assert seen == [[1, 11, 9, 10]]
+
+
+@pytest.mark.usefixtures("offline")
 def test_benchmark_primary_metric_and_direction(monkeypatch):
     from evals import benchmark
 

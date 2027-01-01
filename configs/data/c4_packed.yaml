@@ -1,8 +1,5 @@
-LOAD: [configs/data/c4.yaml]
+LOAD: [configs/data/c4.yaml, configs/data/_packed.yaml]
 TrainDataConfig:
-  loaders: [CycleDataLoader, PackingDataLoader, TorchDataLoader]
-  HFDataset: {streaming: true, checkpointable: true, name: en}
-  Tokenize: {continuous: true}
-  CycleDataLoader: {}
-  PackingDataLoader: {continuous: true, max_seq_len: 2048}
+  loaders: [TorchDataLoader]
+  HFDataset: {name: en}
   TorchDataLoader: {batch_size: 1, num_workers: 0}

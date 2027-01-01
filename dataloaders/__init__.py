@@ -37,7 +37,7 @@ def setup_dataloader(data_cfg, **kwargs):
     """Build the configured chain. Local stage settings override shared defaults."""
     stream = None
     stages = data_cfg["loaders"]
-    for name in stages:
+    for index, name in enumerate(stages):
         factory = DATASETS[name]
         params = inspect.signature(factory).parameters
         settings = data_cfg[name]
@@ -54,6 +54,16 @@ def setup_dataloader(data_cfg, **kwargs):
             options["data_cfg"] = settings
         else:
             options.update({key: value for key, value in settings.items() if accepts_extra or key in params})
+        if factory is TokenizedDataLoader:
+            # A packer that adds EOS owns document boundaries. Other chains
+            # (including saved Phi configs) keep tokenizer-provided special tokens.
+            packer = data_cfg["PackingDataLoader"] if "PackingDataLoader" in stages[index + 1:] else {}
+            options.setdefault("full_documents", options.pop("continuous", packer.get("append_eos", False)))
+        elif factory is PackingDataLoader and "continuous" in options:
+            # Configs saved before the split used a single flag for both settings.
+            continuous = options.pop("continuous")
+            options.setdefault("append_eos", continuous)
+            options.setdefault("strip_padding", not continuous)
         if "iterable" in params or (stream is not None and accepts_extra):
             options["iterable"] = stream
         stream = factory(**options)
@@ -70,7 +80,7 @@ def _sequences(data, counts=None, *, exact=False):
                 # Pack with isolated positions instead of counting synthetic pads.
                 from utils.config import Config
                 index = data.loaders.index(name)
-                settings = Config(max_seq_len=settings.max_seq_len, continuous=True)
+                settings = Config(max_seq_len=settings.max_seq_len, append_eos=True, strip_padding=False)
                 data.PackingDataLoader = settings
                 if name == "PaddingDataLoader":
                     data.loaders[index] = "PackingDataLoader"
@@ -132,14 +142,15 @@ def configure_epochs(data, train, world_size):
         offset += count
 
 
-def uses_assistant_loss(config):
+def requests_assistant_loss(config):
+    """Raw --tokens replaces chat formatting, but cannot satisfy an explicit mask request."""
     for name in config.loaders:
         settings = config[name]
         if settings.get("assistant_only_loss", config.get("assistant_only_loss", False)):
             return True
-        if name == "ShuffleLoader" and any(map(uses_assistant_loss, ShuffleLoader.sources(settings))):
+        if name == "ShuffleLoader" and any(map(requests_assistant_loss, ShuffleLoader.sources(settings))):
             return True
-        if any(uses_assistant_loss(child.TrainDataConfig) for child in settings.get("train_data_configs", [])):
+        if any(requests_assistant_loss(child.TrainDataConfig) for child in settings.get("train_data_configs", [])):
             return True
     return False
 
@@ -148,7 +159,7 @@ def token_file_config(data, path):
     """Apply the local-token override without dropping saved loader settings."""
     from utils.config import load_config
 
-    if uses_assistant_loss(data):
+    if requests_assistant_loss(data):
         raise ValueError("--tokens has no chat role metadata for assistant_only_loss")
     if "TokenFile" in data.loaders:
         data.TokenFile.path = str(path)

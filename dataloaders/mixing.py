@@ -7,8 +7,8 @@ import torch
 from torch.utils.data import IterableDataset
 
 from utils.config import Config, load_config
-from .checkpointing import restore_pending, supports_checkpoints
-from .collators import collate_rows
+from .checkpointing import Stream, restore_pending, supports_checkpoints
+from .collators import collate_rows, with_masks
 
 
 class Rotation:
@@ -34,6 +34,13 @@ class Rotation:
             yield share
 
 
+def _text_targets(sample):
+    """In a chat mixture, every real text token is an eligible target."""
+    row = with_masks(sample)
+    row["assistant_masks"] = row["attention_mask"].bool()
+    return row
+
+
 class Mixture(IterableDataset):
     def __init__(self, train_data_configs, **kwargs):
         from dataloaders import setup_dataloader
@@ -48,10 +55,12 @@ class Mixture(IterableDataset):
         self.max_seq_len = getattr(first, "max_seq_len", None)
         self.batch_size = getattr(first, "batch_size", None)
         self.checkpointable = all(map(supports_checkpoints, self.loaders))
-        self.assistant_only_loss = getattr(first, "assistant_only_loss", False)
-        for loader in self.loaders[1:]:
-            if getattr(loader, "assistant_only_loss", False) != self.assistant_only_loss:
-                raise ValueError("Mixture sources must agree on assistant_only_loss")
+        self.assistant_only_loss = any(getattr(loader, "assistant_only_loss", False) for loader in self.loaders)
+        for i, loader in enumerate(self.loaders):
+            if self.assistant_only_loss and not getattr(loader, "assistant_only_loss", False):
+                if getattr(loader, "chat", False):
+                    raise ValueError("Chat sources must agree on assistant_only_loss")
+                self.loaders[i] = Stream(loader, transform=_text_targets)
             if getattr(getattr(loader, "tokenizer", None), "name_or_path", None) != getattr(self.tokenizer, "name_or_path", None):
                 raise ValueError("Mixture tokenizers must match")
             if getattr(loader, "max_seq_len", None) != self.max_seq_len:

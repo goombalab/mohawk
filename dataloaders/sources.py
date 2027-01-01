@@ -141,7 +141,6 @@ class TokenFile(IterableDataset):
     # One flat prefix is excluded before rank and worker partitioning.
     pre_shard_reservation_key = "path"
     tokenizer = None
-    continuous = True
 
     def __init__(self, path, max_seq_len, reserved_tokens=0, **kwargs):
         super().__init__()

@@ -13,6 +13,23 @@ from utils.retrieval import resolve_heads
 
 
 @pytest.mark.usefixtures("offline")
+@pytest.mark.parametrize("fa2, expected", [(True, "flash_attention_2"), (False, "sdpa")])
+def test_teacher_fa3_fallback(monkeypatch, fa2, expected):
+    import sys
+    from utils.init_model import load_teacher
+
+    monkeypatch.setattr("utils.init_model.get_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
+    monkeypatch.setattr("transformers.utils.is_flash_attn_2_available", lambda: fa2)
+    monkeypatch.setattr("utils.init_model.lazy_init", lambda **kw: kw["details_cfg"])
+    cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False)
+    assert load_teacher(cfg).attn_implementation == expected
+    assert cfg.TrainConfig.attn_implementation == "sdpa"
+
+
+@pytest.mark.usefixtures("offline")
 def test_config_references_and_round_trip(tmp_path):
     cfg = resolve_config(Config(width=32, nested=Config(size="${width}", name="run-${width}")))
     assert cfg.nested.size == 32 and cfg.nested.name == "run-32"
@@ -249,7 +266,7 @@ def test_rad_llama_stage_settings(monkeypatch, world_size, options, expected):
     stages = prepare_stages(load_config(path, resolve=False), args)
     alignment, distillation = stages
     for stage in stages:
-        assert stage.TeacherConfig.attn_implementation == "flash_attention_2"
+        assert stage.TeacherConfig.attn_implementation == "flash_attention_3"
         assert stage.TeacherConfig.fuse_decoder is True
         assert stage.OptimizerConfig.optimizer == "Muon"
         assert stage.OptimizerConfig.muon.lr == pytest.approx(10 * stage.OptimizerConfig.lr)

@@ -104,10 +104,28 @@ def inherit_teacher_config(components, teacher):
     )
 
 
+def teacher_fa3_available():
+    from transformers.utils import is_flash_attn_3_available
+
+    if not is_flash_attn_3_available() or torch.cuda.get_device_capability()[0] != 9:
+        return False
+    # Transformers checks package metadata, which can outlive a compatible CUDA build.
+    try:
+        from flash_attn_interface import flash_attn_func, flash_attn_varlen_func
+    except (ImportError, OSError):
+        return False
+    return callable(flash_attn_func) and callable(flash_attn_varlen_func)
+
+
 def load_teacher(cfg, on_load=None):
     if get_device().type == "cpu":
         cfg.TeacherConfig.mixed_precision = False
         cfg.TeacherConfig.model_dtype = "float32"
+    if cfg.TeacherConfig.get("attn_implementation") == "flash_attention_3" and (
+        cfg.TeacherConfig.model_dtype != "bfloat16" or not teacher_fa3_available()
+    ):
+        logger.info("FlashAttention-3 unavailable, trying FlashAttention-2 for the teacher.")
+        cfg.TeacherConfig.attn_implementation = "flash_attention_2"
     if cfg.TeacherConfig.get("attn_implementation") == "flash_attention_2":
         from transformers.utils import is_flash_attn_2_available
 

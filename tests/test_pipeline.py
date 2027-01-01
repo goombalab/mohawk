@@ -82,7 +82,9 @@ def check_trained_model(recipe, tmp_path):
 
 
 @pytest.mark.parametrize("recipe", ["Llama/1B/pure", "Phi/1.5B/hybrid", "Qwen2/1.5B/hybrid"])
-def test_training_through_registered_streams(recipe, streams, tmp_path, monkeypatch, offline):
+def test_training_through_registered_streams(recipe, streams, tmp_path, monkeypatch, offline, chat_tokenizer):
+    if recipe == "Llama/1B/pure":
+        monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: chat_tokenizer)
     args = local_pipeline(recipe, tmp_path, streaming=True)
     run_cli(monkeypatch, *args)
     check_trained_model(recipe, tmp_path)
@@ -95,7 +97,6 @@ def test_assistant_only_hermes_training(tmp_path, monkeypatch, streams, offline,
 
     args = local_pipeline("Llama/1B/pure", tmp_path, streaming=True)
     cfg = load_config(args[1])
-    cfg.Stages[-1].TrainDataConfig.Tokenize.assistant_only_loss = True
     if empty_group == "first":
         cfg.Stages[-1].TrainConfig.n_tokens = 76
     cfg.save(args[1])
@@ -110,7 +111,6 @@ def test_assistant_only_hermes_training(tmp_path, monkeypatch, streams, offline,
         if len(groups) == {"first": 1, "last": 2}.get(empty_group):
             for batch in batches:
                 batch["assistant_masks"].zero_()
-                batch["next_assistant_token"].fill_(-100)
         return weights(batches)
 
     def observe_step(batch, *args, **kwargs):

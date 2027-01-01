@@ -31,17 +31,6 @@ def response_inputs(prompt, response, positions=None, prompt_mask=None, response
     return tokens, positions, (rows[valid], columns[valid]), valid
 
 
-def append_boundary_target(values, boundary, batch):
-    # A partial pack is right-padded. Attach its next label to the last
-    # real logit, not to the final padding position.
-    result = torch.nn.functional.pad(values, (0, 1))
-    if "attention_mask" in batch:
-        last = batch["attention_mask"].long().sum(dim=1, keepdim=True) - 1
-        return result.scatter_(1, last.clamp_min(0), boundary[:, None])
-    result[:, -1] = boundary
-    return result
-
-
 def assistant_targets(batch):
     # Logits at t predict token t+1. Never shift across a batch or document boundary.
     mask = batch["assistant_masks"]
@@ -52,8 +41,6 @@ def assistant_targets(batch):
         targets = targets & (batch["position_ids"][:, 1:] != 0)
     if "attention_mask" in batch:
         targets = targets & batch["attention_mask"][:, 1:].bool()
-    if "next_assistant_token" in batch:
-        targets = append_boundary_target(targets, batch["next_assistant_token"] != -100, batch)
     return targets
 
 

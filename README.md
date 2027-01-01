@@ -42,11 +42,22 @@ include `fla-core`. Packed documents use the same boundaries as attention. Other
 layouts, evaluation and installations without FLA retain the Mamba-SSM scan when available. CPU runs
 and `use_ref_impl: true` use the reference implementation. No Mamba-SSM patch is required.
 
-FlashAttention is optional and can be installed separately.
+FlashAttention is optional. Install FA2 separately with
 
 ```bash
 python -m pip install flash-attn --no-build-isolation
 ```
+
+For the BF16 Llama RAD teacher on Hopper, install the upstream FA3 package
+from a checkout of [FlashAttention](https://github.com/Dao-AILab/flash-attention).
+Run this from the checkout root with a compatible CUDA toolkit and PyTorch build.
+
+```bash
+python -m pip install --no-build-isolation ./hopper
+```
+
+The recipe requests Transformers' `flash_attention_3`. If the Hopper extension
+is unavailable, Mohawk tries FA2 and then SDPA. The student uses SDPA.
 
 ### Environment Variables
 
@@ -129,7 +140,7 @@ The recipe uses microbatches of 32 for alignment and 16 for distillation. Each u
 
 For comparable measurements, synchronize CUDA on every rank at each optimizer step boundary in `Evaluator.set_step`. Reset peak memory statistics after initialization at step 0. Measure elapsed wall time from the end of step 10 through step 100, including data loading, accumulation and the optimizer. Divide `90 * 128 * 2048` by the slowest rank's elapsed seconds and by four for tokens/s/GPU. Report the largest `torch.cuda.max_memory_allocated()` across ranks over all 100 steps in decimal GB. Exclude checkpoint I/O and profiler runs. Estimate the 7B-token distillation time by multiplying the mean step duration by 26,702.
 
-Record the revision, GPU model, library versions, attention backend, dataset shards and alignment checkpoint alongside results. The BF16 Llama teacher uses FlashAttention-3 on Hopper when a compatible `vllm.vllm_flash_attn` extension is importable (tested with vLLM 0.20.0+cu129). Otherwise it tries FlashAttention-2, then SDPA. Set `TeacherConfig.attn_implementation` to `flash_attention_2` to request FA2 explicitly. The student uses SDPA and the data streams from FineWeb-Edu and FineMath. The local runs used four H100 80 GB GPUs, PyTorch 2.11.0+cu126, Triton 3.8.0, Transformers 4.55.4, FLA Core 0.6.2 and causal-conv1d 1.6.2.post1. They also used an FA3 teacher override (`_flash_attn3_cuda_47281f5`) and cached Parquet shards. Hardware-specific GEMM tuning was a separate experiment. Expect differences in throughput and training trajectories.
+Record the revision, GPU model, library versions, attention backend, dataset shards and alignment checkpoint alongside results. The data streams from FineWeb-Edu and FineMath. The local runs used four H100 80 GB GPUs, PyTorch 2.11.0+cu126, Triton 3.8.0, Transformers 4.55.4, FLA Core 0.6.2 and causal-conv1d 1.6.2.post1. Those earlier measurements used a separate FA3 override and cached Parquet shards. Hardware-specific GEMM tuning was a separate experiment. Expect differences in throughput and training trajectories.
 
 ### Data loading
 

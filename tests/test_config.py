@@ -21,7 +21,7 @@ def test_teacher_fa3_fallback(monkeypatch, fa2, expected):
     monkeypatch.setattr("utils.init_model.get_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
-    monkeypatch.setitem(sys.modules, "vllm.vllm_flash_attn", None)
+    monkeypatch.setitem(sys.modules, "flash_attn_interface", None)
     monkeypatch.setattr("transformers.utils.is_flash_attn_2_available", lambda: fa2)
     monkeypatch.setattr("utils.init_model.lazy_init", lambda **kw: kw["details_cfg"])
     cfg = load_config("configs/Llama/1B/hybrid/pipeline.yaml", resolve=False)
@@ -266,7 +266,7 @@ def test_rad_llama_stage_settings(monkeypatch, world_size, options, expected):
     stages = prepare_stages(load_config(path, resolve=False), args)
     alignment, distillation = stages
     for stage in stages:
-        assert stage.TeacherConfig.attn_implementation == "vllm_fa3"
+        assert stage.TeacherConfig.attn_implementation == "flash_attention_3"
         assert stage.TeacherConfig.fuse_decoder is True
         assert stage.OptimizerConfig.optimizer == "Muon"
         assert stage.OptimizerConfig.muon.lr == pytest.approx(10 * stage.OptimizerConfig.lr)

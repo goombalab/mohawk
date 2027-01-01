@@ -33,7 +33,7 @@ def attention_options(positions, dtype, backend, *, past=0, causal=False, packin
     if packing is None:
         packing = Packing() if past else sequence_packing(positions)
     packed = not past and packing.docs is not None
-    if backend in ("flash_attention_2", "vllm_fa3"):
+    if backend in ("flash_attention_2", "flash_attention_3"):
         if not packed:
             return {}
         offsets = packing.offsets(*positions.shape)

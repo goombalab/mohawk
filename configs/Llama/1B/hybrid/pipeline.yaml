@@ -10,7 +10,7 @@ TrainDataConfig:
   TorchDataLoader: {num_workers: 1}
 TeacherConfig:
   fuse_decoder: true
-  attn_implementation: vllm_fa3
+  attn_implementation: flash_attention_3
   dir: meta-llama/Llama-3.2-1B-Instruct
 DistillConfig:
   name: retrieval-llama

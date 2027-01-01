@@ -1,6 +1,6 @@
 """Optional fused execution of Transformers decoder layers."""
 from contextlib import contextmanager
-from functools import cache, lru_cache
+from functools import cache
 
 import torch
 
@@ -59,47 +59,6 @@ def _register_attention(name, implementation):
     from transformers import AttentionInterface
 
     AttentionInterface.register(name, implementation)
-
-
-@lru_cache(maxsize=16)
-def _dense_offsets(batch, length, device):
-    return torch.arange(batch + 1, device=device, dtype=torch.int32) * length
-
-
-def _fa3_forward(module, query, key, value, attention_mask, dropout=0., scaling=None, **kwargs):
-    """Frozen causal teacher prefill, with one variable-length span per document."""
-    from vllm.vllm_flash_attn import flash_attn_varlen_func
-
-    if (attention_mask is not None or dropout or not module.is_causal or kwargs.get("sliding_window")
-            or query.size(2) != key.size(2) or any(t.requires_grad for t in (query, key, value))):
-        raise ValueError("vllm_fa3 requires frozen, unpadded causal teacher prefill")
-    batch, heads, length, dim = query.shape
-    offsets = kwargs.get("cu_seq_lens_q")
-    if offsets is None:
-        offsets = _dense_offsets(batch, length, query.device)
-    maximum = kwargs.get("max_length_q", length)
-    q, k, v = (t.transpose(1, 2).flatten(0, 1) for t in (query, key, value))
-    output = flash_attn_varlen_func(
-        q, k, v, maximum, offsets, maximum, offsets, softmax_scale=scaling, causal=True, fa_version=3,
-    )
-    return output.view(batch, length, heads, dim), None
-
-
-def register_teacher_fa3():
-    """Register only on Hopper with a compatible optional vLLM extension."""
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
-        return False
-    try:
-        from vllm.vllm_flash_attn import FA3_AVAILABLE
-    except (ImportError, OSError):
-        return False
-    if not FA3_AVAILABLE:
-        return False
-    from transformers.masking_utils import AttentionMaskInterface, flash_attention_mask
-
-    _register_attention("vllm_fa3", _fa3_forward)
-    AttentionMaskInterface.register("vllm_fa3", flash_attention_mask)
-    return True
 
 
 @contextmanager

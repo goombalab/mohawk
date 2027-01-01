@@ -268,7 +268,7 @@ def test_fla_packed_mixer_isolates_documents_and_preserves_fallback(monkeypatch)
     assert fallback.shape == y.shape and torch.isfinite(fallback).all()
 
 
-@pytest.mark.parametrize("backend", ["flash_attention_2", "vllm_fa3"])
+@pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_3"])
 def test_shared_positions_expand_flash_offsets_for_student_and_teacher(backend):
     from components.cores.attention import attention_options
     from components.packing import sequence_packing
@@ -287,13 +287,14 @@ def test_shared_positions_expand_flash_offsets_for_student_and_teacher(backend):
 @torch.no_grad()
 def test_fa3_teacher_isolates_packed_documents():
     from transformers import LlamaConfig, LlamaForCausalLM
-    from components.teacher import register_teacher_fa3, teacher_forward
+    from components.teacher import teacher_forward
+    from utils.init_model import teacher_fa3_available
 
-    if not register_teacher_fa3():
-        pytest.skip("Requires Hopper and vLLM FlashAttention-3")
+    if not teacher_fa3_available():
+        pytest.skip("Requires Hopper and FlashAttention-3")
     cfg = LlamaConfig(hidden_size=256, intermediate_size=512, num_attention_heads=4,
                       num_key_value_heads=2, num_hidden_layers=2, vocab_size=64,
-                      attn_implementation="vllm_fa3")
+                      attn_implementation="flash_attention_3")
     model = LlamaForCausalLM(cfg).to("cuda", torch.bfloat16).eval()
     tokens = torch.randint(64, (2, 8), device="cuda")
     positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]], device="cuda")

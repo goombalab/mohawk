@@ -141,7 +141,7 @@ def test_legacy_packing_and_batched_tokenization():
     assert packed["position_ids"].tolist() == [0, 1, 0, 1, 0]
     assert packed["attention_mask"].tolist() == [1] * 5
     batches = TokenizedDataLoader(tokens.iterable, tokens.tokenizer, "text", batch_size=2, drop_last=True)
-    assert [b.tolist() for b in batches] == [[[3, 0], [4, 0]]]
+    assert [b.tolist() for b in batches] == [[[1, 3, 0], [1, 4, 0]]]
 
 
 @pytest.mark.parametrize("padding", [False, True])
@@ -232,12 +232,12 @@ def test_assistant_padding_preserves_turn_delimiters(chat_tokenizer, masked):
 def test_continuous_chat_resets_positions_at_turn_group_boundary(chat_tokenizer, masked):
     rows = [{"instruction": "one", "output": "two"}] * 2
     stream = TokenizedDataLoader(rows, chat_tokenizer, "instruction", continuous=True, assistant_only_loss=masked)
-    batch = next(iter(PackingDataLoader(stream, max_seq_len=12, continuous=True)))
-    assert batch["position_ids"].tolist() == list(range(6)) * 2
+    batch = next(iter(PackingDataLoader(stream, max_seq_len=14, continuous=True)))
+    assert batch["position_ids"].tolist() == list(range(7)) * 2
 
 
 @pytest.mark.parametrize("continuous,mixed", [(False, False), (True, False), (False, True)])
-def test_packer_preserves_replies_despite_short_limits(instruction_stream, chat_tokenizer, continuous, mixed):
+def test_packer_limits_reply_targets_to_retained_prefix(instruction_stream, chat_tokenizer, continuous, mixed):
     chat_tokenizer.model_max_length = 4
     instruction_stream.Tokenize.continuous = continuous
     if mixed:
@@ -246,9 +246,10 @@ def test_packer_preserves_replies_despite_short_limits(instruction_stream, chat_
     else:
         instruction_stream.Tokenize.max_seq_len = 4
         tokens = setup_dataloader(instruction_stream)
-    batches = list(Batches(PackingDataLoader(tokens, max_seq_len=5, continuous=continuous)))
-    expected = 27 * (2 if mixed else 1)
-    # The final reply may be predicted at a pack boundary without another input block.
+    batches = list(Batches(PackingDataLoader(tokens, max_seq_len=6, continuous=continuous)))
+    expected = 18 * (2 if mixed else 1)
+    # Six slots retain just the first reply token in each conversation.
+    assert all((b["next_assistant_token"] == -100).all() for b in batches)
     assert sum(int(b["assistant_masks"][:, 1:].sum() + (b["next_assistant_token"] != -100).sum())
                for b in batches) == expected
     assert sum(int(assistant_targets(b).sum()) for b in batches) == expected
@@ -272,30 +273,30 @@ def packed_replies(packs, length):
 
 
 @pytest.mark.parametrize("continuous", [True, False])
-@pytest.mark.parametrize("length", [2, 4, 5, 6])
-def test_packed_reply_targets_survive_boundaries(chat_tokenizer, continuous, length):
+@pytest.mark.parametrize("length", [2, 4, 5, 6, 7, 8])
+def test_packed_reply_targets_stop_at_boundaries(chat_tokenizer, continuous, length):
     chat_tokenizer.pad_token = chat_tokenizer.eos_token
     rows = [{"instruction": "one", "output": "two three"}] * 4
     loader = TokenizedDataLoader(rows, chat_tokenizer, "instruction", continuous=continuous,
                                  assistant_only_loss=True)
     packs = PackingDataLoader(loader, max_seq_len=length, continuous=continuous)
     replies, _ = packed_replies(packs, length)
-    assert replies == [10, 11] * 4
+    assert replies == [10, 11][:max(0, length - 5)] * 4
 
 
-@pytest.mark.parametrize("length", [4, 5, 7])
-def test_masked_epoch_budget_and_next_logit(chat_tokenizer, length):
+@pytest.mark.parametrize("length", [5, 6, 9])
+def test_masked_epoch_budget_excludes_discarded_targets(chat_tokenizer, length):
     from distill.schedule import configure_schedule
 
     rows = [{"instruction": "one", "output": "one two three"}] * 10
     stream = TokenizedDataLoader(rows, chat_tokenizer, "instruction", assistant_only_loss=True, continuous=True)
-    train = Config(n_tokens=320, effective_batch_size=1, exact_epochs=True)
+    train = Config(n_tokens=360, effective_batch_size=1, exact_epochs=True)
     configure_schedule(train, 1, length)
     loader = PackingDataLoader(Repeat(stream), max_seq_len=length, continuous=True,
-                               epoch_tokens=80, epochs=4, num_batches=train.steps)
+                               epoch_tokens=90, epochs=4, num_batches=train.steps)
     replies, consumed = packed_replies(islice(loader, train.steps), length)
-    assert consumed == 320
-    assert replies == [9, 10, 11] * 40
+    assert consumed == 360
+    assert replies == [9, 10, 11][:length - 5] * train.steps
 
 
 def test_dpo_preserves_shared_history_and_scores_only_final_reply(chat_tokenizer):

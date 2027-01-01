@@ -17,19 +17,19 @@ from utils.config import Config, load_config
 
 def test_filter_threshold_and_chat_format(streams):
     filtered = streams("fineweb_edu_4plus", 2)
-    assert [next(filtered).flatten().tolist() for _ in range(3)] == [[2, 0], [3, 0], [2, 0]]
-    assert next(streams("hermes_packed", 3)).flatten().tolist() == [5, 6, 0]
+    assert [next(filtered).flatten().tolist() for _ in range(3)] == [[101, 2], [101, 3], [101, 2]]
+    assert next(streams("hermes_packed", 4)).flatten().tolist() == [101, 5, 6, 0]
 
 
 def test_balanced_by_tokens_not_dataset_size(streams):
     first, second = islice(streams("fineweb_finemath", 2048), 2)
-    assert first.flatten().tolist() == [1, 0, 2, 0, 3, 0, 4, 0] * 256
-    assert second.flatten().tolist() == [9, 0] * 1024
+    assert first.flatten().tolist() == ([101, 1, 0, 101, 2, 0, 101, 3, 0, 101, 4, 0] * 171)[:2048]
+    assert second.flatten().tolist() == ([101, 9, 0] * 683)[:2048]
 
 
-def test_epoch_restart_preserves_partial_packs(streams):
+def test_epoch_restart_counts_only_emitted_tokens(streams):
     packed = torch.cat(list(islice(streams("c4_packed", 4, 6), 3)))
-    assert packed.flatten().tolist() == [1, 0, 2, 0, 3, 0] * 2
+    assert packed.flatten().tolist() == [101, 1, 0, 101, 101, 3, 101, 1, 101, 2, 0, 101]
     with pytest.raises(ValueError, match="positive"):
         next(streams("c4_packed", 4, 0))
 
@@ -89,10 +89,10 @@ def test_validation_prefix_uses_one_loader_contract(tmp_path, streams, local):
     stages = prepare_stages(cfg, args)
     validation = stages[-2].EvalConfig[-1].DataConfig
     first = next(iter(setup_dataloader(validation)))["input_ids"]
-    assert first.tolist() == ([[0, 1]] if local else [[2, 0]])
+    assert first.tolist() == ([[0, 1]] if local else [[101, 2]])
     for stage in stages[:-1]:
         train = next(iter(setup_dataloader(stage.TrainDataConfig)))["input_ids"]
-        assert train.tolist() == ([[2, 3]] if local else [[3, 0]])
+        assert train.tolist() == ([[2, 3]] if local else [[101, 3]])
     assert ("reserved_tokens" in stages[-1].TrainDataConfig.get("TokenFile", {})) == local
 
 
@@ -102,7 +102,7 @@ def test_validation_prefix_stays_out_of_later_epochs(streams):
     data.PackingDataLoader.max_seq_len = 2
     data.PackingDataLoader.reserved_tokens = 2
     loader = setup_dataloader(data)
-    assert [b["input_ids"].tolist() for b in islice(loader, 3)] == [[[3, 0]]] * 3
+    assert [b["input_ids"].tolist() for b in islice(loader, 3)] == [[[101, 3]]] * 3
 
 
 def test_checkpointable_stream_matches_native_shuffle(sharded_stream):
@@ -120,9 +120,9 @@ def test_workers_reserve_only_the_held_out_batch(sharded_stream):
     data.TorchDataLoader.num_workers = 2
     validation = reserve_validation(data, [Config(TrainDataConfig=data)], 2)
     held_out = next(iter(setup_dataloader(validation)))
-    assert held_out["input_ids"].tolist() == [[1, 0, 2, 0], [3, 0, 4, 0]]
+    assert held_out["input_ids"].tolist() == [[101, 1, 0, 101], [101, 3, 0, 101]]
     batches = list(islice(setup_dataloader(data), 2))
-    assert [b["input_ids"].tolist() for b in batches] == [[[5, 0, 6, 0]], [[51, 0, 52, 0]]]
+    assert [b["input_ids"].tolist() for b in batches] == [[[101, 5, 0, 101]], [[101, 51, 0, 101]]]
 
 
 def test_single_worker_pool_and_native_mapped_source(streams, hf_rows):
@@ -138,7 +138,7 @@ def test_single_worker_pool_and_native_mapped_source(streams, hf_rows):
     assert not issubclass(TokenizedDataLoader, DataLoader)
     loader = setup_dataloader(data)
     iterator = iter(loader)
-    first = [int(next(iterator)["input_ids"][0, 0]) for _ in range(4)]
+    first = [int(next(iterator)["input_ids"][0, 1]) for _ in range(4)]
     assert isinstance(loader.loader, StatefulDataLoader)
     assert sorted(first) == [1, 2, 3, 4]
     iterator.close()
@@ -147,7 +147,7 @@ def test_single_worker_pool_and_native_mapped_source(streams, hf_rows):
     assert saved
     resumed = setup_dataloader(data)
     resumed.load_state_dict(saved)
-    assert [int(b["input_ids"][0, 0]) for b in islice(resumed, 4)] == first
+    assert [int(b["input_ids"][0, 1]) for b in islice(resumed, 4)] == first
 
 
 def test_json_padding_eval_and_local_yaml(tmp_path):
@@ -209,11 +209,11 @@ def test_validation_isolated_across_worker_layouts(sharded_stream):
     parallel.TorchDataLoader.num_workers = 2
     stages = [Config(TrainDataConfig=data) for data in (parallel, sharded_stream)]
     validation = reserve_validation(sharded_stream, stages, sequences=12)
-    held_out = next(iter(setup_dataloader(validation)))["input_ids"][:, 0].tolist()
+    held_out = next(iter(setup_dataloader(validation)))["input_ids"][:, 1].tolist()
     assert len(set(held_out)) == 12
     for stage in stages:
         batches = islice(setup_dataloader(stage.TrainDataConfig), 200)
-        seen = {int(batch["input_ids"][0, 0]) for batch in batches}
+        seen = {int(batch["input_ids"][0, 1]) for batch in batches}
         assert seen == set(range(1, 101)) - set(held_out)
 
 
@@ -323,7 +323,7 @@ def test_exact_unpacked_token_budget_uses_isolated_packs(instruction_stream, pad
     configure_epochs(cfg, train, 1)
     batches = list(islice(setup_dataloader(cfg), 3))
     assert sum(int(batch["attention_mask"].sum()) for batch in batches) == 24
-    assert batches[0]["position_ids"][0, 6] == 0
+    assert batches[0]["position_ids"][0, 7] == 0
     assert batches[1]["position_ids"][0, 4] == 0
 
 

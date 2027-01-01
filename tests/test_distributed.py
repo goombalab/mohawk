@@ -225,3 +225,38 @@ def test_ddp_full_blocks(tmp_path, offline):
     run_two_ranks(args)
     state = get_model_weights(str(tmp_path / "out/llamba-1b/1-hidden_state_alignment"))
     assert all(torch.isfinite(t).all() for t in state.values())
+
+
+@pytest.mark.usefixtures("offline")
+def test_fsdp_validation_with_replicated_embedding(tmp_path):
+    import torch.distributed as dist
+    from training_wrapper import FSDPTrainingWrapper
+
+    class TiedModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.backbone = torch.nn.Module()
+            self.backbone.embedding = torch.nn.Embedding(16, 8).requires_grad_(False)
+            self.backbone.layers = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+
+        def forward(self, tokens):
+            hidden = self.backbone.layers[0](self.backbone.embedding(tokens))
+            return hidden @ self.backbone.embedding.weight.T
+
+    cfg = Config(TrainConfig=Config(replicate_frozen_embedding=True))
+    wrapper = FSDPTrainingWrapper(config=cfg, mixed_precision=True)
+    wrapper._model = TiedModel()
+    wrapper.cpu_offload = False
+    wrapper.use_orig_params = True
+    tokens = torch.arange(4)[None]
+    with torch.no_grad(), torch.autocast("cpu", torch.bfloat16):
+        expected = wrapper.model(tokens)
+    dist.init_process_group("gloo", init_method=(tmp_path / "init").as_uri(), rank=0, world_size=1)
+    try:
+        wrapper._setup_fsdp("SHARD_GRAD_OP", False)
+        wrapper.model.eval()
+        with torch.no_grad():
+            torch.testing.assert_close(wrapper(tokens), expected)
+        assert wrapper.module.backbone.embedding.weight.dtype == torch.float32
+    finally:
+        dist.destroy_process_group()

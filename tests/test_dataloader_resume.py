@@ -50,9 +50,9 @@ def test_plain_text_tokenizer_batches_keep_individual_rows(instruction_stream, h
     cfg.loaders.append("TorchDataLoader")
     cfg.TorchDataLoader = Config(batch_size=2)
     (first,), (second,), _ = check_replay(cfg, 1, 1)
-    assert first["input_ids"].shape == (2, 4 if padded else 2)
-    assert first["attention_mask"].sum(1).tolist() == [1, 2]
-    assert second["attention_mask"].sum(1).tolist() == [3, 1]
+    assert first["input_ids"].shape == (2, 4 if padded else 3)
+    assert first["attention_mask"].sum(1).tolist() == [2, 3]
+    assert second["attention_mask"].sum(1).tolist() == [4, 2]
 
 
 @pytest.mark.parametrize("workers", [0, 2])
@@ -135,17 +135,19 @@ def test_streaming_mixture_checkpoint_with_prefetch(sharded_stream):
     check_replay(cfg, 7, 14)
 
 
-def test_previous_packed_checkpoint_replays_without_retokenizing(sharded_stream, monkeypatch):
+def test_packed_resume_rejects_old_schedule_and_skips_consumed_rows(sharded_stream, monkeypatch):
     data = sharded_stream
     data.HFDataset.shuffle_buffer_size = 7
     source = setup_dataloader(data)
     it = iter(source)
     next(it)
     state = source.state_dict()
-    state.pop("schedule")
-    state["source"].pop("layout")
-    assert set(state) == {"source", "pending", "remaining", "skip"}
-    assert set(state["source"]) == {"path", "name", "split", "index", "buffer_size"}
+    legacy = deepcopy(state)
+    legacy.pop("schedule")
+    legacy["pending"] = torch.tensor([8])
+    with pytest.raises(ValueError, match="packing schedule"):
+        setup_dataloader(data).load_state_dict(legacy)
+    assert "pending" not in state
     expected = next(it)
     it.close()
     calls = []
@@ -274,13 +276,14 @@ def test_assistant_only_packing_and_replay(chat_tokenizer, continuous, reply_sou
         return
     assert not first["assistant_masks"].any()
     restored, state = restore(packed, lambda: PackingDataLoader(tokens(), max_seq_len=length, continuous=True))
-    assert state["pending_mask"].tolist() == [False, True, True, False]
+    assert "pending_mask" not in state and first["next_assistant_token"] == -100
     expected = list(it)
-    assert expected[0]["assistant_masks"].tolist() == [False, True, True]
+    assert len(expected) == 3
+    assert all(b["input_ids"].tolist() == [1, 5, 9] and not b["assistant_masks"].any() for b in expected)
     torch.testing.assert_close(list(restored), expected)
 
 
-def test_legacy_packed_chat_resume_validates_mask_and_carries_overflow(chat_tokenizer, reply_source):
+def test_legacy_packed_chat_resume_validates_mask_and_discards_overflow(chat_tokenizer, reply_source):
     from dataloaders import TokenizedDataLoader
     from dataloaders.checkpointing import ReadAhead
 
@@ -402,7 +405,7 @@ def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed,
     cfg.Tokenize.assistant_only_loss = masked
     if packed:
         cfg.loaders.append("PackingDataLoader")
-        cfg.PackingDataLoader = Config(max_seq_len=5, continuous=True)
+        cfg.PackingDataLoader = Config(max_seq_len=7, continuous=True)
     paths = []
     for index in range(2):
         cfg.HFDataset.skip_samples = index
@@ -414,14 +417,14 @@ def test_shuffled_chat_batching_and_replay(instruction_stream, tmp_path, packed,
         data.TorchDataLoader = Config(batch_size=3)
     (first,), _, _ = check_replay(data, 1)
     size = 3 if outer else 2
-    assert first["input_ids"].shape == (size, 5 if packed else 7)
+    assert first["input_ids"].shape == (size, 7)
     if masked:
         assert assistant_targets(first).shape[0] == size
         if not outer:
             assert int(assistant_targets(first).sum()) == 3
         if packed:
             assert first["next_assistant_token"].shape == (size,)
-            assert assistant_targets(first).shape == (size, 5)
+            assert assistant_targets(first).shape == (size, 7)
 
 
 @pytest.mark.parametrize("key,value", [("min_score", 2), ("skip_samples", 1), ("epoch_tokens", 7),

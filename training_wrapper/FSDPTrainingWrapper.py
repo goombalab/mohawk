@@ -36,6 +36,11 @@ class FSDPTrainingWrapper(BaseTrainingWrapper):
         return self._model.module
     
     def __call__(self, *args, **kwargs):
+        # FSDP leaves the replicated embedding in FP32. Full-model evaluation
+        # needs autocast for both the first block and the tied output projection.
+        if (self.mixed_precision and not self.model.training and self.mode == "train"
+                and self.config.TrainConfig.get("replicate_frozen_embedding", False)):
+            return super().__call__(*args, **kwargs)
         if self.mode == "inference":
             with torch.no_grad():
                 return self._model(*args, **kwargs)

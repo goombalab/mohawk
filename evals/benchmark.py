@@ -51,7 +51,7 @@ if __name__ == "__main__":
 
 import pandas as pd
 import torch
-from lm_eval.models.huggingface import HFLM
+from lm_eval.models.huggingface import HFLM as HarnessLM
 
 # distributed
 import torch.distributed as torch_dist
@@ -157,6 +157,40 @@ def _local_hf_cache_mode(enabled):
                 setattr(module, key, os.environ.get(key, original) if key.endswith("CACHE") else True)
         http.reset_sessions()
         yield
+
+
+class HFLM(HarnessLM):
+    """Keep BOS when the harness left-truncates prompts to the context window."""
+
+    def _loglikelihood_tokens(self, requests, **kwargs):
+        bos = self.tokenizer.bos_token_id
+        if self.add_bos_token and bos is not None:
+            # The last answer token is a target only. Reserve one input slot
+            # for BOS without changing any of the scored answer tokens.
+            prompts = []
+            for key, context, answer in requests:
+                room = self.max_length - len(answer)
+                if len(context) > room + 1 or context[:1] != [bos]:
+                    context = [bos, *(context[-room:] if room > 0 else [])]
+                prompts.append((key, context, answer))
+            requests = prompts
+        return super()._loglikelihood_tokens(requests, **kwargs)
+
+    def tok_batch_encode(self, strings, padding_side="left", left_truncate_len=None, truncation=False):
+        ids, mask = super().tok_batch_encode(strings, padding_side, left_truncate_len, truncation)
+        bos = self.tokenizer.bos_token_id
+        if self.add_bos_token and bos is not None:
+            rows = [row[valid.bool()] for row, valid in zip(ids, mask, strict=True)]
+            if any(not len(row) or row[0] != bos for row in rows):
+                rows = [row if len(row) and row[0] == bos else torch.nn.functional.pad(row, (1, 0), value=bos)
+                        for row in rows]
+                if left_truncate_len:
+                    rows = [torch.cat((row[:1], row[1:][-(left_truncate_len - 1):])) if left_truncate_len > 1
+                            else row[:1] for row in rows]
+                pad = partial(torch.nn.utils.rnn.pad_sequence, batch_first=True, padding_side=padding_side)
+                ids = pad(rows, padding_value=self.tokenizer.pad_token_id)
+                mask = pad([torch.ones_like(row) for row in rows])
+        return ids, mask
 
 
 class DistributedHFLM(HFLM):
@@ -290,7 +324,7 @@ def _benchmark(
 def run_benchmark(args, backend):
     device = str(distributed_utils.get_device(args.device))
     tokenizer = get_tokenizer(args.dir, local_files_only=args.local_files_only)
-    options = dict(tokenizer=tokenizer, backend="causal", batch_size=args.batch_size)
+    options = dict(tokenizer=tokenizer, backend="causal", batch_size=args.batch_size, add_bos_token=True)
     if backend == "hf":
         model = build_n_load_model(args.dir, device=device, local_files_only=args.local_files_only,
                                    attn_implementation=None).model.eval()
@@ -298,7 +332,7 @@ def run_benchmark(args, backend):
     else:
         wrapper = load_inference_wrapper(args.dir, device)
         adapter = DistributedHFLM if world_size > 1 else HFLM
-        wrapped = adapter(wrapper, max_length=2048, add_bos_token=True, **options)
+        wrapped = adapter(wrapper, max_length=2048, **options)
 
     results = _benchmark(wrapped, _tasks_from_arg(args.tasks), False, args.limit,
                          args.num_fewshot, device, args.local_files_only)

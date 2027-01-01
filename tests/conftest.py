@@ -46,7 +46,7 @@ def streams(monkeypatch):
     class Tokenizer:
         name_or_path = "test"
         eos_token_id = pad_token_id = 0
-        bos_token_id = 1
+        bos_token_id = 101  # Distinct from all numbered fixture documents.
         special_tokens_map = {"pad_token": "pad"}
 
         def apply_chat_template(self, conversation, **kwargs):

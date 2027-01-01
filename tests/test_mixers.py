@@ -268,19 +268,46 @@ def test_fla_packed_mixer_isolates_documents_and_preserves_fallback(monkeypatch)
     assert fallback.shape == y.shape and torch.isfinite(fallback).all()
 
 
-def test_shared_positions_expand_flash_offsets_for_student_and_teacher():
+@pytest.mark.parametrize("backend", ["flash_attention_2", "vllm_fa3"])
+def test_shared_positions_expand_flash_offsets_for_student_and_teacher(backend):
     from components.cores.attention import attention_options
     from components.packing import sequence_packing
 
     positions = torch.tensor([[0, 1, 0, 1]])
     packing = sequence_packing(positions)
-    backend = "flash_attention_2"
     teacher = SimpleNamespace(config=Config(_attn_implementation=backend))
     for options in (attention_options(positions.expand(2, -1), torch.bfloat16, backend, packing=packing),
                     teacher_options(teacher, positions, packing, batch_size=2)):
         for side in ("q", "k"):
             assert options[f"cu_seq_lens_{side}"].tolist() == [0, 2, 4, 6, 8]
             assert options[f"max_length_{side}"] == 2
+
+
+@pytest.mark.usefixtures("offline_env")
+@torch.no_grad()
+def test_fa3_teacher_isolates_packed_documents():
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from components.teacher import register_teacher_fa3, teacher_forward
+
+    if not register_teacher_fa3():
+        pytest.skip("Requires Hopper and vLLM FlashAttention-3")
+    cfg = LlamaConfig(hidden_size=256, intermediate_size=512, num_attention_heads=4,
+                      num_key_value_heads=2, num_hidden_layers=2, vocab_size=64,
+                      attn_implementation="vllm_fa3")
+    model = LlamaForCausalLM(cfg).to("cuda", torch.bfloat16).eval()
+    tokens = torch.randint(64, (2, 8), device="cuda")
+    positions = torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]], device="cuda")
+    packed = teacher_forward(model, tokens, positions, use_cache=False).logits
+    changed = tokens.clone()
+    changed[:, :3] = (changed[:, :3] + 1) % 64
+    other = teacher_forward(model, changed, positions, use_cache=False).logits
+    assert torch.equal(packed[:, 3:], other[:, 3:])
+    separate = torch.cat([teacher_forward(model, part, None, use_cache=False).logits
+                          for part in tokens.split([3, 5], dim=1)], dim=1)
+    torch.testing.assert_close(packed, separate, atol=0.02, rtol=0.02)
+    model.config._attn_implementation = "sdpa"
+    reference = teacher_forward(model, tokens, positions, use_cache=False).logits
+    torch.testing.assert_close(packed, reference, atol=0.02, rtol=0.02)
 
 
 @pytest.mark.usefixtures("offline")

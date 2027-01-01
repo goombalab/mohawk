@@ -108,6 +108,14 @@ def load_teacher(cfg, on_load=None):
     if get_device().type == "cpu":
         cfg.TeacherConfig.mixed_precision = False
         cfg.TeacherConfig.model_dtype = "float32"
+    if cfg.TeacherConfig.get("attn_implementation") == "vllm_fa3":
+        from components.teacher import register_teacher_fa3
+
+        if cfg.TeacherConfig.model_dtype == "bfloat16" and register_teacher_fa3():
+            logger.info("Using vLLM FlashAttention-3 for the teacher.")
+        else:
+            logger.info("vLLM FlashAttention-3 unavailable, trying FlashAttention-2 for the teacher.")
+            cfg.TeacherConfig.attn_implementation = "flash_attention_2"
     if cfg.TeacherConfig.get("attn_implementation") == "flash_attention_2":
         from transformers.utils import is_flash_attn_2_available
 

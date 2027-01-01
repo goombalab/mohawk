@@ -276,8 +276,12 @@ class Mixer(nn.Module):
                 out = out.unsqueeze(1) if len(u.shape) == 2 else out
                 return {"hidden_states": out}
 
+        packing = kwargs.get("packing")
+        if packing is None:
+            packing = sequence_packing(position_ids)
+        seq_idx = packing.seq_idx
         use_fla = (
-            state is None and self.training and u.is_cuda and not use_ref_impl
+            state is None and (self.training or seq_idx is not None) and u.is_cuda and not use_ref_impl
             and _HAS_FLA and self.n_v_heads == self.n_qk_heads
             # FLA's 16-bit value gradient requires even key and value widths.
             and self.d_state % 2 == 0 and self.headdim % 2 == 0
@@ -289,10 +293,6 @@ class Mixer(nn.Module):
         if padded_len > seqlen:
             u = F.pad(u, (0, 0, 0, padded_len - seqlen))
 
-        packing = kwargs.get("packing")
-        if packing is None:
-            packing = sequence_packing(position_ids)
-        seq_idx = packing.seq_idx
         if seq_idx is not None:
             if state is not None:
                 raise ValueError("Packed prefill with a shared inference cache is unsupported")
@@ -335,7 +335,11 @@ class Mixer(nn.Module):
             return {"transfer_factors": dict(A_log=A_log[:, :seqlen], B=B[:, :seqlen],
                                              C=C[:, :seqlen], D=self.D.clone())}
 
-        use_reference = use_ref_impl or not u.is_cuda or (not use_fla and mamba_chunk_scan_combined is None)
+        # The combined kernel masks states but subtracts decay prefix sums
+        # spanning documents. Use per-document FLA offsets or the masked SSD.
+        use_reference = use_ref_impl or not u.is_cuda or (
+            not use_fla and (seq_idx is not None or mamba_chunk_scan_combined is None)
+        )
         if return_mixer_matrix:
             outputs["transfer_matrix"] = materialize_mixer(
                 A_log[:, :seqlen], B[:, :seqlen], C[:, :seqlen], self.D, seq_idx=packing.seq_idx

@@ -1,4 +1,4 @@
-"""Token budgets, epoch boundaries and continuous or BOS-delimited packing."""
+"""Token budgets, epoch boundaries and document-isolated packing."""
 import torch
 import torch.nn.functional as F
 
@@ -36,7 +36,7 @@ class Repeat(Stream):
 
 
 class PackingDataLoader(Stream):
-    """Pack continuous token streams or legacy BOS-delimited sequences."""
+    """Pack documents with independent positions and a BOS at each start."""
 
     def __init__(self, iterable, max_seq_len=2048, continuous=False, epoch_tokens=None,
                  reserved_tokens=0, reserve_before_workers=False, epochs=None, num_batches=None,
@@ -47,7 +47,6 @@ class PackingDataLoader(Stream):
         if max_seq_len < (2 if self.assistant_only_loss else 1):
             raise ValueError("Pack length must allow a context token and a target for chat loss")
         self.variable_length = False
-        self.reset_positions = not continuous or self.assistant_only_loss or self.chat
         self.epoch_index = 0
         self.epochs = epochs
         self.num_batches = num_batches
@@ -62,8 +61,6 @@ class PackingDataLoader(Stream):
         self.reservation = (reserved_tokens, reserve_before_workers)
         self.reserved_tokens = reserved_tokens
         self.skip = None
-        self.pending = torch.empty(0, dtype=torch.long)
-        self.pending_mask = torch.empty(0, dtype=torch.bool)
         self.continuous = continuous
         self.max_seq_len = max_seq_len
         self.bos_token = iterable.tokenizer.bos_token_id
@@ -74,15 +71,14 @@ class PackingDataLoader(Stream):
             self.bos_token = self.pad_token
 
         self.queued = []
-        self.held_out = {}
+        self.held_out = set()
         if reserve_before_workers and reserved_tokens:
             # Different worker counts change HF shuffle order. Match exact
-            # tokenized documents, retaining any suffix outside validation.
+            # tokenized documents using the same block boundaries as validation.
             remaining = reserved_tokens
             for ids, _ in self._tokenized_documents():
-                key = ids.numpy().tobytes()
-                self.held_out[key] = max(self.held_out.get(key, 0), min(remaining, len(ids)))
-                remaining -= len(ids)
+                self.held_out.add(ids.numpy().tobytes())
+                remaining -= self._reserved_count(remaining, len(ids))
                 if remaining <= 0:
                     break
             self.reserved_tokens = 0
@@ -119,13 +115,20 @@ class PackingDataLoader(Stream):
                 continue
             yield ids[keep], None if mask is None else mask[keep]
 
-    def _legacy_documents(self):
+    def _reserved_count(self, remaining, length):
+        # Validation discards the tail at each block boundary, even when
+        # reserving multiple blocks from a single worker.
+        return min(length, (remaining - 1) % self.max_seq_len + 1)
+
+    def _tokenized_documents(self):
         for ids, mask in self._tokens():
-            if not len(ids) or ids[0] != self.bos_token:
+            if not len(ids):
+                continue
+            if ids[0] != self.bos_token:
                 ids = F.pad(ids, (1, 0), value=self.bos_token)
                 if mask is not None:
                     mask = F.pad(mask, (1, 0))
-            if self.pad_token == self.eos_token and self.eos_token is not None and ids[-1] != self.eos_token:
+            if (self.continuous or self.pad_token == self.eos_token) and self.eos_token is not None and ids[-1] != self.eos_token:
                 ids = F.pad(ids, (0, 1), value=self.eos_token)
                 if mask is not None:
                     mask = F.pad(mask, (0, 1))
@@ -183,96 +186,60 @@ class PackingDataLoader(Stream):
                 if not 0 <= limit <= length:
                     raise ValueError("Token budget incompatible with worker layout")
                 self.block_index = (i + 1) % blocks
-            # Fill each block once. Only the unfinished document survives a yield.
+            # Text overflows are discarded. Only emitted tokens use the epoch budget.
             ids = torch.empty(length, dtype=torch.long)
             masks = torch.zeros(length, dtype=torch.bool) if self.assistant_only_loss else None
-            positions = torch.empty_like(ids) if self.reset_positions else None
+            positions = torch.empty_like(ids)
             used = 0
             while used < limit:
-                if not self.pending.numel():
-                    document = next(documents, None)
-                    if document is None:
-                        break
-                    self.pending, self.pending_mask = document
-                count = min(limit - used, len(self.pending))
+                document = next(documents, None)
+                if document is None:
+                    break
+                tokens, mask = document
+                count = min(limit - used, len(tokens))
                 dest = slice(used, used + count)
-                ids[dest] = self.pending[:count]
-                if positions is not None:
-                    positions[dest] = torch.arange(count)
+                ids[dest] = tokens[:count]
+                positions[dest] = torch.arange(count)
                 if masks is not None:
-                    masks[dest] = self.pending_mask[:count]
-                    self.pending_mask = self.pending_mask[count:]
-                self.pending = self.pending[count:]
+                    masks[dest] = mask[:count]
+                if self.remaining is not None:
+                    self.remaining -= count
                 used = dest.stop
             if used < length:
                 if used < limit and (masks is None or not masks[1:used].any()):
                     return
                 ids[used:] = self.pad_token if self.pad_token is not None else 0
-                if positions is not None:
-                    positions[used:] = 0
-            batch = {"input_ids": ids}
-            if positions is not None:
-                batch["position_ids"] = positions
-            if positions is not None or blocks:
-                batch["attention_mask"] = torch.arange(length) < used
+                positions[used:] = 0
+            batch = {"input_ids": ids, "position_ids": positions, "attention_mask": torch.arange(length) < used}
             if masks is not None:
                 batch["assistant_masks"] = masks
-                # The last logit can predict the next token in this document.
-                # Do not replay context or charge it to the epoch twice.
-                batch["next_assistant_token"] = (
-                    self.pending[0].clone() if len(self.pending) and self.pending_mask[0]
-                    else ids.new_tensor(-100)
-                )
+                batch["next_assistant_token"] = ids.new_tensor(-100)
             yield batch
             if used < limit:
                 return
 
     def state_dict(self):
-        state = {"source": super().state_dict(), "pending": self.pending.clone(),
-                 "remaining": self.remaining, "skip": self.skip}
+        state = {"source": super().state_dict(), "remaining": self.remaining, "skip": self.skip}
         if self.num_batches is not None:
             state.update(block_index=self.block_index, epoch_index=self.epoch_index)
         state["schedule"] = self._schedule()
         if self.queued and self.remaining != 0:
             state["queued"] = self.queued.copy()
-        if self.assistant_only_loss:
-            state["pending_mask"] = self.pending_mask.clone()
         return state
 
     def _schedule(self):
         return (self.epoch_tokens, self.epochs, self.num_batches, self.worker_batch_size,
-                self.max_seq_len, self.continuous, self.reservation, self.worker_blocks, self.block_offset)
+                self.max_seq_len, self.continuous, self.reservation, self.worker_blocks, self.block_offset,
+                "document_bos", self.assistant_only_loss)
 
     def load_state_dict(self, state):
-        if "schedule" in state:
-            if tuple(state["schedule"]) != self._schedule():
-                raise ValueError("Cannot change packing schedule on resume")
-        elif self.epoch_tokens is not None or state.get("remaining") is not None:
-            raise ValueError("Checkpoint lacks a compatible packing schedule")
-        if not self.continuous and "pending" not in state and not self.assistant_only_loss:
-            return super().load_state_dict(state)
-        if self.assistant_only_loss != ("pending_mask" in state):
-            raise ValueError("Cannot change assistant_only_loss on packed checkpoint resume")
+        if tuple(state.get("schedule", ())) != self._schedule():
+            raise ValueError("Cannot change packing schedule or assistant_only_loss on resume")
         self.block_index = state.get("block_index", 0)
         self.epoch_index = state.get("epoch_index", 0)
         self.queued = state.get("queued", []).copy()
-        self.pending = state["pending"]
-        if self.assistant_only_loss:
-            self.pending_mask = state["pending_mask"]
-            if self.pending_mask.shape != self.pending.shape:
-                raise ValueError("Checkpoint assistant mask does not match pending tokens")
         self.remaining, self.skip = state["remaining"], state["skip"]
         super().load_state_dict(state["source"])
-
-    def _tokenized_documents(self):
-        for ids, mask in self._tokens():
-            if not ids.numel():
-                continue
-            if self.eos_token is not None and ids[-1] != self.eos_token:
-                ids = torch.cat((ids, ids.new_tensor([self.eos_token])))
-                if mask is not None:
-                    mask = F.pad(mask, (0, 1))
-            yield ids, mask
 
     def _documents(self, budgets):
         worker = torch.utils.data.get_worker_info()
@@ -294,9 +261,7 @@ class PackingDataLoader(Stream):
                 cycle = getattr(self.iterable, "cycle", 0)
                 self.skip = reserved
                 emitted = False
-            documents = self._tokenized_documents() if self.continuous else self._legacy_documents()
-            for ids, mask in documents:
-                start = self.held_out.get(ids.numpy().tobytes(), 0) if self.held_out else 0
+            for ids, mask in self._tokenized_documents():
                 if (reserved or self.held_out) and getattr(self.iterable, "cycle", 0) != cycle:
                     if cycle and not emitted:
                         raise ValueError("Validation prefix leaves no training tokens")
@@ -304,17 +269,12 @@ class PackingDataLoader(Stream):
                     emitted = False
                     self.skip = reserved
                 if self.skip:
-                    count = min(self.skip, ids.numel() - start)
-                    self.skip -= count
-                    start += count
-                if start == ids.numel():
+                    self.skip -= self._reserved_count(self.skip, ids.numel())
+                    continue
+                if self.held_out and ids.numpy().tobytes() in self.held_out:
                     continue
                 emitted = True
-                end = None if self.remaining is None else start + self.remaining
-                ids = ids[start:end]
-                if self.remaining is not None:
-                    self.remaining -= ids.numel()
-                yield ids, None if mask is None else mask[start:end]
+                yield ids[:self.remaining], mask
                 if self.remaining == 0:
                     break
             else:

@@ -171,6 +171,9 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
         ids = tokenizer.encode(example)
         if ids[:len(prompt)] != prompt:
             raise ValueError("Tokenizer merged the answer with the prompt")
+        bos = getattr(tokenizer, "bos_token_id", None)
+        if bos is not None and ids[:1] != [bos]:
+            return torch.tensor([bos, *ids]), len(prompt) + 1
         return torch.tensor(ids), len(prompt)
     if kind == "classic":
         return torch.cat([torch.as_tensor(row["input_ids"]) for row in batch]).int()
@@ -205,6 +208,17 @@ def _collate(batch, *, tokenizer, kind, chat_template, add_generation_prompt, re
             options["add_special_tokens"] = False
         texts = [_first(row, "text", "data", "content") for row in batch]
         encoded = tokenizer(texts, **options)
+        # Packed streams add BOS at the document boundary in the packer.
+        # Unpacked text (including perplexity) may use a tokenizer whose
+        # special-token processor does not prepend BOS.
+        bos = getattr(tokenizer, "bos_token_id", None)
+        if not continuous and bos is not None:
+            ids = encoded["input_ids"]
+            if not ids.size(1) or (ids[:, 0] != bos).any():
+                mask = encoded.get("attention_mask", torch.ones_like(ids))
+                rows = [row[valid.bool()] for row, valid in zip(ids, mask, strict=True)]
+                rows = [row if len(row) and row[0] == bos else F.pad(row, (1, 0), value=bos) for row in rows]
+                encoded = collate_rows(rows, pad_id=tokenizer.pad_token_id, max_length=options.get("max_length"))
         return dict(encoded) if include_attention else encoded["input_ids"]
     if kind == "instruction":
         conversations = [[{"role": "user", "content": prompt},

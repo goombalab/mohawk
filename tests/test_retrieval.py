@@ -274,6 +274,44 @@ def test_transfer_preserves_environment_token(monkeypatch):
     assert os.environ["HF_TOKEN"] == "test-token"
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA BF16"))])
+def test_packed_hybrid_document_isolation(device, tmp_path, offline_env):
+    from dataloaders import PackingDataLoader
+
+    class Documents:
+        tokenizer = SimpleNamespace(bos_token_id=101, pad_token_id=0, eos_token_id=0)
+
+        def __iter__(self):
+            for length, token in ((65, 2), (90, 3), (38, 4), (110, 5)):
+                yield torch.full((length,), token)
+
+    packs = list(PackingDataLoader(Documents(), max_seq_len=136, continuous=True))
+    ids, positions = [torch.stack([b[key] for b in packs]).to(device)
+                      for key in ("input_ids", "position_ids")]
+    assert torch.equal(ids == 101, positions == 0)
+    assert ids[:, 1].tolist() == [2, 4]
+    later = torch.arange(136, device=device)[None] >= torch.tensor([[67], [40]], device=device)
+    assert (positions[later] == 0).sum() == 2
+    cfg = resolve_heads(load_config(local_pipeline("Llama/1B/hybrid", tmp_path)[1]))
+    model = build_local_model(cfg.ComponentsConfig, device=device, dtype=torch.float32,
+                              attn_implementation="sdpa")
+    changed = ids.masked_fill(~later & (positions != 0), 7)
+    for training in (True, False):
+        model.train(training)
+        x = model.backbone.embedding(ids).detach().requires_grad_()
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == "cuda"):
+            logits = model(inputs_embeds=x, position_ids=positions).logits
+            with torch.no_grad():
+                other = model(input_ids=changed, position_ids=positions).logits
+        assert torch.isfinite(logits).all()
+        assert not torch.equal(logits[~later], other[~later])
+        assert torch.equal(logits[later], other[later])
+        grad, = torch.autograd.grad(logits[later].float().square().mean(), x)
+        assert torch.isfinite(grad).all() and grad[later].count_nonzero()
+        assert not grad[~later].count_nonzero()
+
+
 @pytest.mark.parametrize("recipe", ["Llama/1B/hybrid", "Qwen2/1.5B/hybrid"])
 def test_retrieval_mixer_outputs_match_projected_branches(recipe, tmp_path, offline):
     from contextlib import ExitStack

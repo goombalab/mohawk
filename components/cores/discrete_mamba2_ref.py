@@ -55,10 +55,9 @@ def ssd_minimal_discrete(X, A_log, B, C, block_len, initial_states=None, seq_idx
 
     # 2. Compute the state for each intra-chunk
     # (right term of low-rank factorization of off-diagonal blocks; B terms)
-    decay_states = torch.exp((A_cumsum[:, :, :, -1:] - A_cumsum))
-    if seq_idx is not None:
-        # Only the final document in a chunk contributes to the outgoing state.
-        decay_states = decay_states.masked_fill(ids[:, None] != ids[:, None, :, -1:], 0)
+    # The final row already has exactly the outgoing state's decay factors.
+    # Subtracting chunk-wide prefix sums leaks rounding and gradients across resets.
+    decay_states = length[..., -1, :]
     states = torch.einsum("bclhn,bhcl,bclhp->bchpn", B, decay_states, X)
 
     # 3. Compute the inter-chunk SSM recurrence; produces correct SSM states at chunk boundaries
